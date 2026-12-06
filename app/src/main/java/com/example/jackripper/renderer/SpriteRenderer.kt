@@ -121,6 +121,10 @@ object SpriteRenderer {
         val frameOffX = frame?.xOffset ?: 0f
         val frameOffY = frame?.yOffset ?: 0f
 
+        // Pixel-art sprites (< 256px) look blurry if bilinear-filtered; keep them razor crisp
+        bitmapPaint.isFilterBitmap =
+            bitmapPaint.isFilterBitmap && (sprite.width >= 256 || sprite.height >= 256)
+
         matrix.reset()
         matrix.postTranslate(
             -sprite.xAxis.toFloat() + frameOffX,

@@ -116,7 +116,10 @@ object AirParser {
                 if (group != null && image != null && ticks != null) {
                     val flip = parts.getOrNull(5)?.trim()?.uppercase().orEmpty()
                     val blend = parts.getOrNull(6)?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
-                    if (blend != null && blend !in setOf("A", "S", "A1", "AS")) {
+                    val isKnownBlend = blend == null ||
+                        blend in setOf("A", "S", "A1") ||
+                        Regex("""^AS\d+D\d+$""").matches(blend)
+                    if (!isKnownBlend) {
                         warnings.add("AIR line ${idx + 1}: Blend mode '$blend' rendered with standard alpha.")
                     }
                     currentFrames.add(

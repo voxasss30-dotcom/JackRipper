@@ -1,7 +1,21 @@
 package com.example
 
 import com.example.jackripper.animation.AnimationSystem
+import com.example.jackripper.audio.CombatAudioSink
+import com.example.jackripper.combat.CombatEngine
+import com.example.jackripper.combat.MatchMode
+import com.example.jackripper.input.InputState
+import com.example.jackripper.input.MultiTouchGamepadController
+import com.example.jackripper.manifest.CharacterImportReport
+import com.example.jackripper.manifest.CharacterManifest
+import com.example.jackripper.manifest.CharacterStats
+import com.example.jackripper.manifest.CompatibilityStatus
+import com.example.jackripper.manifest.DefMetadata
+import com.example.jackripper.manifest.MappedMoveset
+import com.example.jackripper.manifest.SffIndexSummary
+import com.example.jackripper.manifest.SndSummary
 import com.example.jackripper.manifest.SpriteKey
+import com.example.jackripper.manifest.StateDefinition
 import com.example.jackripper.mugen.AirParser
 import com.example.jackripper.mugen.CmdParser
 import com.example.jackripper.mugen.CnsParser
@@ -9,6 +23,7 @@ import com.example.jackripper.mugen.DefParser
 import com.example.jackripper.mugen.SffParser
 import com.example.jackripper.mugen.SndParser
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -175,6 +190,144 @@ class MugenParsersTest {
         assertTrue(res.report.parsed)
         assertEquals(1, res.sounds.size)
         assertTrue(res.sounds.containsKey(SpriteKey(5, 0)))
+    }
+
+    @Test
+    fun `air parser accepts AS255D255 blend without warnings`() {
+        val air = """
+            [Begin Action 1000]
+            0, 0, 0, 0, 3, , AS255D255
+            0, 1, 0, 0, 4, H, A1
+        """.trimIndent()
+        val res = AirParser.parse(air, "anim.air")
+        assertTrue(res.report.parsed)
+        assertTrue(res.report.warnings.isEmpty())
+        assertEquals("AS255D255", res.actions[1000]!!.frames[0].blendMode)
+    }
+
+    @Test
+    fun `sff v2 inspector accepts format 1 empty placeholder without unsupported warning`() {
+        val buf = ByteBuffer.allocate(68 + 28).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("ElecbyteSpr\u0000".toByteArray(Charsets.US_ASCII))
+        buf.put(byteArrayOf(1, 0, 0, 2)) // ver 2.0.0.1
+        buf.position(36)
+        buf.putInt(68) // spriteOffset
+        buf.putInt(1)  // spriteCount
+        buf.putInt(68) // paletteOffset
+        buf.putInt(0)  // paletteCount
+        buf.position(68)
+        buf.putShort(9000.toShort())
+        buf.putShort(0.toShort())
+        buf.position(68 + 14)
+        buf.put(1.toByte()) // format 1 dummy entry
+
+        val inspect = SffParser.inspectSff(buf.array())
+        assertTrue(inspect.errors.isEmpty())
+        assertTrue(inspect.unsupportedFormats.isEmpty())
+        assertEquals(1, inspect.spriteCount)
+        assertTrue(SpriteKey(9000, 0) in inspect.availableKeys)
+    }
+
+    @Test
+    fun `cns parser marks unrecognized AI triggers false while keeping RoundState recognized`() {
+        val cns = """
+            [Statedef 200]
+            type = S
+            movetype = A
+            ctrl = 0
+            anim = 200
+
+            [State 200, AIOnly]
+            type = ChangeState
+            trigger1 = var(59) > 0
+            value = 1000
+
+            [State 200, FightOnly]
+            type = CtrlSet
+            trigger1 = RoundState = 2
+            trigger1 = Time = 0
+            value = 1
+        """.trimIndent()
+        val res = CnsParser.parse(listOf("moves.cns" to cns))
+        val st = res.states[200]!!
+        assertFalse(st.controllers[0].triggers[0][0].isRecognized)
+        assertTrue(st.controllers[1].triggers[0][0].isRecognized)
+        assertEquals(2, st.controllers[1].triggers[0][0].roundStateEquals)
+    }
+
+    @Test
+    fun `combat engine allows walking jumping attacking despite AI triggers and gamepad latches fast taps`() {
+        val gamepad = MultiTouchGamepadController()
+        gamepad.updateRaw(InputState(holdA = true))
+        gamepad.updateRaw(InputState(holdA = false))
+        val consumed = gamepad.consumeTickInput()
+        assertTrue(consumed.justA)
+
+        val cns = """
+            [Statedef 40]
+            type = S
+            ctrl = 0
+
+            [Statedef 200]
+            type = S
+            movetype = A
+            anim = 200
+            ctrl = 0
+
+            [State 200, BadTriggerShouldNotFire]
+            type = ChangeState
+            trigger1 = var(59) = 1
+            value = 9999
+
+            [Statedef 1000]
+            type = S
+            movetype = A
+            anim = 1000
+            ctrl = 0
+        """.trimIndent()
+        val air = """
+            [Begin Action 0]
+            0, 0, 0, 0, 5
+            [Begin Action 20]
+            0, 0, 0, 0, 5
+            [Begin Action 40]
+            0, 0, 0, 0, 5
+            [Begin Action 200]
+            0, 0, 0, 0, 6
+            [Begin Action 1000]
+            0, 0, 0, 0, 6
+        """.trimIndent()
+        val cnsRes = CnsParser.parse(listOf("moves.cns" to cns))
+        val airRes = AirParser.parse(air, "anim.air")
+        val manifest = CharacterManifest(
+            id = "test_char",
+            folderName = "TestChar",
+            folderDocId = "doc",
+            defFileName = "test.def",
+            metadata = DefMetadata("Test", "Test", "Author", "", "1.0", null, null, emptyList(), null, null, null, null, emptyList()),
+            stats = CharacterStats(),
+            animations = airRes.actions,
+            states = cnsRes.states,
+            commands = emptyList(),
+            commandTriggers = emptyList(),
+            moveset = MappedMoveset(200, 200, 1000, 1000, 1000, 200, 200),
+            sffSummary = SffIndexSummary("2.0", 1, 1, null, null, null, emptyList()),
+            sndSummary = SndSummary(0, null, emptyList()),
+            importReport = CharacterImportReport(CompatibilityStatus.VALID, emptyList(), emptyList())
+        )
+        val noOpAudio = object : CombatAudioSink {
+            override fun playCharacterSound(ownerId: String, key: SpriteKey) = Unit
+            override fun playSynthHit(heavy: Boolean) = Unit
+            override fun playSynthGuard() = Unit
+            override fun playKoSignal() = Unit
+        }
+        val engine = CombatEngine(manifest, manifest, MatchMode.TRAINING, noOpAudio)
+        val startSnap = engine.stepTick(InputState())
+        val movedSnap = engine.stepTick(InputState(dirX = 1))
+        assertTrue(movedSnap.p1.x > startSnap.p1.x)
+
+        val atkSnap = engine.stepTick(InputState(justC = true))
+        assertEquals(1000, atkSnap.p1.stateId)
     }
 
     private fun buildMinimal8BitPcx(width: Int, height: Int, pixelColorIndex: Int): ByteArray {

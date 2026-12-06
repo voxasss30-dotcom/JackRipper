@@ -16,7 +16,14 @@ import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
 
-class AudioManager(private val context: Context) {
+interface CombatAudioSink {
+    fun playCharacterSound(ownerId: String, key: SpriteKey)
+    fun playSynthHit(heavy: Boolean = false)
+    fun playSynthGuard()
+    fun playKoSignal()
+}
+
+class AudioManager(private val context: Context) : CombatAudioSink {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var soundPool: SoundPool? = null
@@ -68,7 +75,7 @@ class AudioManager(private val context: Context) {
         }
     }
 
-    fun playCharacterSound(ownerId: String, key: SpriteKey) {
+    override fun playCharacterSound(ownerId: String, key: SpriteKey) {
         val vol = sfxVolume.coerceIn(0f, 1f)
         if (vol <= 0.01f) return
         val mapKey = "$ownerId:${key.group}:${key.image}"
@@ -89,7 +96,7 @@ class AudioManager(private val context: Context) {
         playTone(freqHz = 980.0, durationMs = 75, gain = 0.28f * sfxVolume)
     }
 
-    fun playSynthHit(heavy: Boolean = false) {
+    override fun playSynthHit(heavy: Boolean) {
         playTone(
             freqHz = if (heavy) 135.0 else 210.0,
             durationMs = if (heavy) 110 else 65,
@@ -97,11 +104,11 @@ class AudioManager(private val context: Context) {
         )
     }
 
-    fun playSynthGuard() {
+    override fun playSynthGuard() {
         playTone(freqHz = 520.0, durationMs = 55, gain = 0.26f * sfxVolume)
     }
 
-    fun playKoSignal() {
+    override fun playKoSignal() {
         playTone(freqHz = 110.0, durationMs = 240, gain = 0.45f * sfxVolume)
     }
 

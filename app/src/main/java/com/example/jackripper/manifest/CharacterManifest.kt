@@ -88,6 +88,8 @@ data class ProjectileSpec(
 
 data class TriggerCondition(
     val raw: String,
+    val isRecognized: Boolean = false,
+    val alwaysTrue: Boolean? = null,
     val timeEquals: Int? = null,
     val timeGreaterOrEqual: Int? = null,
     val animTimeEquals: Int? = null,
@@ -99,7 +101,10 @@ data class TriggerCondition(
     val requireMoveHit: Boolean = false,
     val minPower: Int? = null,
     val stateTypeEquals: String? = null,
-    val requireCtrl: Boolean? = null
+    val requireCtrl: Boolean? = null,
+    val aliveEquals: Boolean? = null,
+    val roundStateEquals: Int? = null,
+    val roundStateNotEquals: Int? = null
 )
 
 enum class StateControllerType {

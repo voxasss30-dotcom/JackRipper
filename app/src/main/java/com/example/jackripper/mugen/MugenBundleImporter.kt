@@ -3,6 +3,7 @@ package com.example.jackripper.mugen
 import com.example.jackripper.manifest.CharacterImportReport
 import com.example.jackripper.manifest.CharacterManifest
 import com.example.jackripper.manifest.CharacterStats
+import com.example.jackripper.manifest.CommandTrigger
 import com.example.jackripper.manifest.CompatibilityStatus
 import com.example.jackripper.manifest.ComponentReport
 import com.example.jackripper.manifest.DefMetadata
@@ -10,6 +11,8 @@ import com.example.jackripper.manifest.MappedMoveset
 import com.example.jackripper.manifest.SffIndexSummary
 import com.example.jackripper.manifest.SndSummary
 import com.example.jackripper.manifest.SpriteKey
+import com.example.jackripper.manifest.StateControllerType
+import com.example.jackripper.manifest.StateDefinition
 import com.example.jackripper.storage.CharacterFolderFile
 import com.example.jackripper.storage.CharacterFolderHandle
 import com.example.jackripper.storage.JackRipperStorageManager
@@ -140,7 +143,10 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
         val cnsPaths = buildList {
             meta.cnsFile?.let { add(it) }
             addAll(meta.stFiles)
-        }.distinct()
+        }.distinct().filterNot { path ->
+            val fname = path.substringAfterLast('/').lowercase()
+            fname == "ia.cns" || fname == "ai.cns" || fname.endsWith("_ai.cns")
+        }
         val resolvedCnsFiles = if (cnsPaths.isNotEmpty()) {
             cnsPaths.mapNotNull { path ->
                 resolveBundleFile(handle.files, path, null)?.let { file ->
@@ -150,7 +156,9 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
             }
         } else {
             handle.files.filter {
-                it.name.endsWith(".cns", ignoreCase = true) || it.name.endsWith(".st", ignoreCase = true)
+                (it.name.endsWith(".cns", ignoreCase = true) || it.name.endsWith(".st", ignoreCase = true)) &&
+                    !it.name.equals("ia.cns", ignoreCase = true) &&
+                    !it.name.equals("ai.cns", ignoreCase = true)
             }.mapNotNull { file ->
                 val txt = storageManager.readBytes(file.uri)?.toString(Charsets.UTF_8)
                 if (txt != null) file.relativePath to txt else null
@@ -210,7 +218,7 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
             else -> CompatibilityStatus.VALID
         }
 
-        val moveset = resolveMoveset(cnsResult.states.keys, cmdResult.triggers)
+        val moveset = resolveMoveset(cnsResult.states, airResult.actions.keys, cmdResult.triggers)
 
         return CharacterManifest(
             id = handle.folderName.lowercase(),
@@ -252,39 +260,102 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
     }
 
     private fun resolveMoveset(
-        stateIds: Set<Int>,
-        triggers: List<com.example.jackripper.manifest.CommandTrigger>
+        states: Map<Int, StateDefinition>,
+        actionIds: Set<Int>,
+        triggers: List<CommandTrigger>
     ): MappedMoveset {
-        fun findTriggerState(keywords: List<String>, excludeAir: Boolean = true): Int? {
-            return triggers.firstOrNull { trig ->
+        val stateIds = states.keys
+
+        fun hasRenderableAnim(stateId: Int): Boolean {
+            val animId = states[stateId]?.anim ?: stateId
+            return animId in actionIds
+        }
+
+        fun hasAttackBehavior(stateId: Int): Boolean {
+            val st = states[stateId] ?: return false
+            return st.moveType == "A" || st.controllers.any {
+                it.type == StateControllerType.HIT_DEF || it.type == StateControllerType.PROJECTILE
+            }
+        }
+
+        fun pickBestState(candidates: List<Int>, exclude: Set<Int> = emptySet()): Int? {
+            val filtered = candidates.filter { it in stateIds && it !in exclude }
+            return filtered.firstOrNull { hasRenderableAnim(it) && hasAttackBehavior(it) }
+                ?: filtered.firstOrNull { hasRenderableAnim(it) }
+                ?: filtered.firstOrNull { hasAttackBehavior(it) }
+                ?: filtered.firstOrNull()
+        }
+
+        fun findTriggerState(
+            keywords: List<String>,
+            excludeAir: Boolean = true,
+            exclude: Set<Int> = emptySet()
+        ): Int? {
+            val matches = triggers.filter { trig ->
                 val n = trig.commandName.lowercase()
                 (!excludeAir || trig.requiredStateType != "A") &&
                     trig.targetState in stateIds &&
+                    trig.targetState !in exclude &&
                     keywords.any { n == it || n.contains(it) }
-            }?.targetState
+            }.map { it.targetState }.distinct()
+            return pickBestState(matches, exclude)
         }
 
-        val attackA = findTriggerState(listOf("a", "x", "lp", "light", "punch"))
-            ?: listOf(200, 210, 230).firstOrNull { it in stateIds }
-        val attackB = findTriggerState(listOf("b", "y", "hp", "heavy", "kick"))
-            ?: listOf(210, 220, 240, 250).firstOrNull { it in stateIds && it != attackA }
+        val used = mutableSetOf<Int>()
+
+        val attackA = findTriggerState(listOf("a", "x", "lp", "light", "punch", "golpe", "combo1"))
+            ?: pickBestState(listOf(200, 210, 230, 240) + stateIds.filter { it in 200..299 }.sorted())
+            ?: stateIds.firstOrNull { it in 200..399 && hasRenderableAnim(it) }
+        attackA?.let { used.add(it) }
+
+        val attackB = findTriggerState(listOf("b", "y", "hp", "heavy", "kick", "fuerte", "patada", "combo2"), exclude = used)
+            ?: pickBestState(listOf(210, 220, 240, 250) + stateIds.filter { it in 200..299 }.sorted(), exclude = used)
             ?: attackA
-        val attackC = findTriggerState(listOf("c", "z", "qcf", "special", "236", "hadou"))
-            ?: stateIds.firstOrNull { it in 1000..1999 }
-            ?: listOf(220, 250).firstOrNull { it in stateIds }
+        attackB?.let { used.add(it) }
+
+        val attackC = findTriggerState(
+            listOf("c", "z", "qcf", "special", "especial", "236", "hadou", "rasengan", "kunai", "proj"),
+            exclude = used
+        )
+            ?: pickBestState(
+                stateIds.filter { it in 1000..1999 && states[it]?.controllers?.any { c -> c.type == StateControllerType.PROJECTILE } == true }.sorted() +
+                    stateIds.filter { it in 1000..1999 }.sorted() +
+                    triggers.filter { it.targetState in 1000..1999 && it.requiredStateType != "A" }.map { it.targetState } +
+                    listOf(220, 250, 260),
+                exclude = used
+            )
             ?: attackB
-        val attackD = findTriggerState(listOf("dp", "qcb", "skill", "214", "623", "d"))
-            ?: stateIds.firstOrNull { it in 1000..2999 && it != attackC }
-            ?: stateIds.firstOrNull { it in 2000..2999 }
+        attackC?.let { used.add(it) }
+
+        val attackD = findTriggerState(
+            listOf("d", "dp", "qcb", "skill", "214", "623", "hiraishin", "tele", "dash"),
+            exclude = used
+        )
+            ?: pickBestState(
+                stateIds.filter { it in 1000..2999 }.sorted() +
+                    triggers.filter { it.targetState in 200..2999 && it.requiredStateType != "A" }.map { it.targetState },
+                exclude = used
+            )
             ?: attackC
-        val attackUlt = triggers.firstOrNull { it.minPower >= 1000 && it.targetState in stateIds }?.targetState
-            ?: findTriggerState(listOf("hyper", "super", "ult", "final", "236236"))
-            ?: stateIds.firstOrNull { it >= 3000 }
+        attackD?.let { used.add(it) }
+
+        val attackUlt = pickBestState(
+            triggers.filter { it.minPower >= 1000 }.map { it.targetState },
+            exclude = emptySet()
+        )
+            ?: findTriggerState(listOf("hyper", "super", "ult", "final", "236236", "awakening", "modo"))
+            ?: pickBestState(stateIds.filter { it >= 3000 }.sorted() + stateIds.filter { it in 2000..2999 }.sorted())
             ?: attackD
-        val crouchAtk = listOf(400, 410, 430, 440).firstOrNull { it in stateIds } ?: attackA
-        val airAtk = triggers.firstOrNull { it.requiredStateType == "A" && it.targetState in stateIds }?.targetState
-            ?: listOf(600, 610, 630, 640).firstOrNull { it in stateIds }
-            ?: attackA
+
+        val crouchAtk = pickBestState(
+            listOf(400, 410, 420, 430, 440) + stateIds.filter { it in 400..499 }.sorted()
+        ) ?: attackA
+
+        val airAtk = pickBestState(
+            triggers.filter { it.requiredStateType == "A" }.map { it.targetState } +
+                listOf(600, 610, 620, 630, 640) +
+                stateIds.filter { it in 600..699 }.sorted()
+        ) ?: attackA
 
         return MappedMoveset(
             attackA = attackA,

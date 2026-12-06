@@ -1,7 +1,7 @@
 package com.example.jackripper.combat
 
 import com.example.jackripper.animation.AnimationSystem
-import com.example.jackripper.audio.AudioManager
+import com.example.jackripper.audio.CombatAudioSink
 import com.example.jackripper.input.CommandBuffer
 import com.example.jackripper.input.InputState
 import com.example.jackripper.manifest.CharacterManifest
@@ -17,7 +17,7 @@ class CombatEngine(
     p1Manifest: CharacterManifest,
     p2Manifest: CharacterManifest,
     private val matchMode: MatchMode,
-    private val audioManager: AudioManager
+    private val audioManager: CombatAudioSink
 ) {
     companion object {
         const val STAGE_HALF_WIDTH = 340f
@@ -36,6 +36,7 @@ class CombatEngine(
         hp = p1Manifest.stats.life,
         trailHp = p1Manifest.stats.life.toFloat(),
         maxHp = p1Manifest.stats.life,
+        power = if (matchMode == MatchMode.TRAINING) p1Manifest.stats.power else 1000.coerceAtMost(p1Manifest.stats.power),
         maxPower = p1Manifest.stats.power
     )
 
@@ -48,6 +49,7 @@ class CombatEngine(
         hp = p2Manifest.stats.life,
         trailHp = p2Manifest.stats.life.toFloat(),
         maxHp = p2Manifest.stats.life,
+        power = 1000.coerceAtMost(p2Manifest.stats.power),
         maxPower = p2Manifest.stats.power
     )
 
@@ -84,7 +86,7 @@ class CombatEngine(
             RoundPhase.ROUND_INTRO -> {
                 stepIdleOnly(p1)
                 stepIdleOnly(p2)
-                if (phaseTicks >= 95) {
+                if (phaseTicks >= 75) {
                     phase = RoundPhase.FIGHT
                     phaseTicks = 0
                 }
@@ -229,7 +231,6 @@ class CombatEngine(
                     enterState(p2, 180)
                 }
                 else -> {
-                    // Time over
                     val p1Pct = p1.hp.toFloat() / p1.maxHp
                     val p2Pct = p2.hp.toFloat() / p2.maxHp
                     if (p1Pct >= p2Pct) {
@@ -298,8 +299,11 @@ class CombatEngine(
             }
         }
 
-        // Run CNS state controllers for current state
-        runStateControllers(f, cmdBuffer)
+        // Run CNS state controllers for active attack/special states (>= 200)
+        // Core locomotion states (0..59) are engine-owned so custom common1/IA overrides cannot lock ctrl
+        if (f.stateId >= 200) {
+            runStateControllers(f, cmdBuffer)
+        }
 
         // Apply physics
         when {
@@ -335,10 +339,10 @@ class CombatEngine(
         f.animState = AnimationSystem.step(f.manifest.animations, f.animState)
         f.stateTime++
 
-        // Auto-return to idle/crouch when a finite attack/action finishes if no CNS ChangeState fired
+        // Auto-return to idle/air when a finite attack finishes or safety timeout hits
         val curAction = AnimationSystem.resolveAction(f.manifest.animations, f.animState.actionId)
         val hasLoop = curAction != null && curAction.frames.lastOrNull()?.durationTicks == -1
-        if (f.stateId >= 200 && f.moveType != "H" && f.animState.loopCompleted && !hasLoop) {
+        if (f.stateId >= 200 && f.moveType != "H" && (f.animState.loopCompleted && !hasLoop || f.stateTime > 150)) {
             if (f.y < FLOOR_Y) {
                 enterState(f, 50)
             } else {
@@ -356,7 +360,7 @@ class CombatEngine(
         val isAir = f.y < FLOOR_Y
         val isCrouch = !isAir && input.dirY > 0
 
-        // 1. Check character CMD triggers first for motion inputs
+        // 1. Check character CMD motion triggers (> 1 step) first
         for (trig in f.manifest.commandTriggers) {
             if (trig.minPower > f.power) continue
             if (trig.requiredStateType == "A" && !isAir) continue
@@ -390,11 +394,10 @@ class CombatEngine(
     }
 
     private fun handleMovementInput(f: FighterRuntime, input: InputState) {
-        if (f.y < FLOOR_Y) return // In air, keep jump momentum
+        if (f.y < FLOOR_Y) return
 
         val relX = input.dirX * f.facing
         if (input.dirY < 0) {
-            // Jump
             enterState(f, 40)
             f.velY = f.manifest.stats.jumpNeuY
             f.velX = when {
@@ -536,13 +539,13 @@ class CombatEngine(
         ctrl: StateController,
         cmdBuffer: CommandBuffer
     ): Boolean {
-        if (ctrl.triggers.isEmpty()) return f.stateTime == 0
+        if (ctrl.triggers.isEmpty()) return false
         val currentAction = AnimationSystem.resolveAction(f.manifest.animations, f.animState.actionId)
         val totalAnimTicks = currentAction?.frames?.sumOf { it.durationTicks.coerceAtLeast(1) } ?: 1
         val remainingAnimTicks = (totalAnimTicks - f.animState.totalTicksInAction).coerceAtLeast(0)
 
         return ctrl.triggers.any { andGroup ->
-            andGroup.all { cond -> checkCondition(f, cond, remainingAnimTicks, cmdBuffer) }
+            andGroup.isNotEmpty() && andGroup.all { cond -> checkCondition(f, cond, remainingAnimTicks, cmdBuffer) }
         }
     }
 
@@ -552,6 +555,10 @@ class CombatEngine(
         remainingAnimTicks: Int,
         cmdBuffer: CommandBuffer
     ): Boolean {
+        // CRITICAL: Unrecognized triggers evaluate to false so unsupported CNS/AI logic cannot hijack states
+        if (!cond.isRecognized) return false
+
+        cond.alwaysTrue?.let { if (!it) return false }
         cond.timeEquals?.let { if (f.stateTime != it) return false }
         cond.timeGreaterOrEqual?.let { if (f.stateTime < it) return false }
         cond.animTimeEquals?.let { target ->
@@ -572,6 +579,10 @@ class CombatEngine(
         cond.minPower?.let { if (f.power < it) return false }
         cond.stateTypeEquals?.let { if (f.stateType != it) return false }
         cond.requireCtrl?.let { if (f.ctrl != it) return false }
+        cond.aliveEquals?.let { wantAlive -> if ((f.hp > 0) != wantAlive) return false }
+        val curRoundState = if (phase == RoundPhase.FIGHT) 2 else 1
+        cond.roundStateEquals?.let { if (curRoundState != it) return false }
+        cond.roundStateNotEquals?.let { if (curRoundState == it) return false }
         return true
     }
 
@@ -589,8 +600,8 @@ class CombatEngine(
             f.moveType = def.moveType
             f.physics = def.physics
             f.ctrl = when {
+                newStateId in listOf(0, 10, 11, 12, 20, 21, 40, 50) -> true
                 def.ctrl != null -> def.ctrl != 0
-                newStateId in listOf(0, 10, 11, 12, 20, 21, 50) -> true
                 else -> false
             }
             def.velSetX?.let { f.velX = it * f.facing }

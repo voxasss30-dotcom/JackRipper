@@ -352,25 +352,76 @@ object CnsParser {
             val trimmed = clause.trim()
             if (trimmed.isEmpty()) return@mapNotNull null
             val lower = trimmed.lowercase().replace(" ", "")
+
+            val alwaysTrue = when (lower) {
+                "1", "true" -> true
+                "0", "false" -> false
+                else -> null
+            }
+            val timeEq = when (lower) {
+                "!time" -> 0
+                else -> Regex("""^time=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            }
+            val timeGe = Regex("""^time>=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val animTimeEq = Regex("""^animtime=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val animElemEq = Regex("""^animelem=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val cmdEq = Regex("""^command="([^"]+)"$""", RegexOption.IGNORE_CASE)
+                .matchEntire(trimmed.replace(" ", ""))?.groupValues?.get(1)
+            val velYGe = Regex("""^vely>=(-?\d+(?:\.\d+)?)$""").matchEntire(lower)?.groupValues?.get(1)?.toFloatOrNull()
+            val posYGe = Regex("""^posy>=(-?\d+(?:\.\d+)?)$""").matchEntire(lower)?.groupValues?.get(1)?.toFloatOrNull()
+            val reqContact = lower == "movecontact" || lower == "movecontact=1"
+            val reqHit = lower == "movehit" || lower == "movehit=1"
+            val minPow = Regex("""^power>=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val stTypeEq = Regex("""^statetype=([scali])$""").matchEntire(lower)?.groupValues?.get(1)?.uppercase()
+            val reqCtrl = when (lower) {
+                "ctrl=1", "ctrl" -> true
+                "ctrl=0", "!ctrl" -> false
+                else -> null
+            }
+            val aliveEq = when (lower) {
+                "alive", "alive=1" -> true
+                "!alive", "alive=0" -> false
+                else -> null
+            }
+            val rsEq = Regex("""^roundstate=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val rsNeq = Regex("""^roundstate!=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+
+            val recognized = alwaysTrue != null ||
+                timeEq != null ||
+                timeGe != null ||
+                animTimeEq != null ||
+                animElemEq != null ||
+                cmdEq != null ||
+                velYGe != null ||
+                posYGe != null ||
+                reqContact ||
+                reqHit ||
+                minPow != null ||
+                stTypeEq != null ||
+                reqCtrl != null ||
+                aliveEq != null ||
+                rsEq != null ||
+                rsNeq != null
+
             TriggerCondition(
                 raw = trimmed,
-                timeEquals = Regex("""^time=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull(),
-                timeGreaterOrEqual = Regex("""^time>=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull(),
-                animTimeEquals = Regex("""^animtime=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull(),
-                animElemEquals = Regex("""^animelem=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull(),
-                commandEquals = Regex("""^command="([^"]+)"$""", RegexOption.IGNORE_CASE)
-                    .matchEntire(trimmed.replace(" ", ""))?.groupValues?.get(1),
-                velYGreaterOrEqual = Regex("""^vely>=(-?\d+(?:\.\d+)?)$""").matchEntire(lower)?.groupValues?.get(1)?.toFloatOrNull(),
-                posYGreaterOrEqual = Regex("""^posy>=(-?\d+(?:\.\d+)?)$""").matchEntire(lower)?.groupValues?.get(1)?.toFloatOrNull(),
-                requireMoveContact = lower.contains("movecontact"),
-                requireMoveHit = lower.contains("movehit"),
-                minPower = Regex("""^power>=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull(),
-                stateTypeEquals = Regex("""^statetype=([scali])$""").matchEntire(lower)?.groupValues?.get(1)?.uppercase(),
-                requireCtrl = when (lower) {
-                    "ctrl=1", "ctrl" -> true
-                    "ctrl=0", "!ctrl" -> false
-                    else -> null
-                }
+                isRecognized = recognized,
+                alwaysTrue = alwaysTrue,
+                timeEquals = timeEq,
+                timeGreaterOrEqual = timeGe,
+                animTimeEquals = animTimeEq,
+                animElemEquals = animElemEq,
+                commandEquals = cmdEq,
+                velYGreaterOrEqual = velYGe,
+                posYGreaterOrEqual = posYGe,
+                requireMoveContact = reqContact,
+                requireMoveHit = reqHit,
+                minPower = minPow,
+                stateTypeEquals = stTypeEq,
+                requireCtrl = reqCtrl,
+                aliveEquals = aliveEq,
+                roundStateEquals = rsEq,
+                roundStateNotEquals = rsNeq
             )
         }
     }

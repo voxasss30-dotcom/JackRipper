@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -43,19 +44,35 @@ class MultiTouchGamepadController {
     private var prevD = false
     private var prevUlt = false
 
+    @Volatile private var latchA = false
+    @Volatile private var latchB = false
+    @Volatile private var latchC = false
+    @Volatile private var latchD = false
+    @Volatile private var latchUlt = false
+
     fun updateRaw(next: InputState) {
+        if (next.holdA && !rawInput.holdA) latchA = true
+        if (next.holdB && !rawInput.holdB) latchB = true
+        if (next.holdC && !rawInput.holdC) latchC = true
+        if (next.holdD && !rawInput.holdD) latchD = true
+        if (next.holdUlt && !rawInput.holdUlt) latchUlt = true
         rawInput = next
     }
 
     fun consumeTickInput(): InputState {
         val snap = rawInput
         val out = snap.copy(
-            justA = snap.holdA && !prevA,
-            justB = snap.holdB && !prevB,
-            justC = snap.holdC && !prevC,
-            justD = snap.holdD && !prevD,
-            justUlt = snap.holdUlt && !prevUlt
+            justA = latchA || (snap.holdA && !prevA),
+            justB = latchB || (snap.holdB && !prevB),
+            justC = latchC || (snap.holdC && !prevC),
+            justD = latchD || (snap.holdD && !prevD),
+            justUlt = latchUlt || (snap.holdUlt && !prevUlt)
         )
+        latchA = false
+        latchB = false
+        latchC = false
+        latchD = false
+        latchUlt = false
         prevA = snap.holdA
         prevB = snap.holdB
         prevC = snap.holdC
@@ -122,17 +139,25 @@ fun VirtualGamepadOverlay(
         }
     }
 
+    val currentDpadCenter by rememberUpdatedState(dpadCenter)
+    val currentActionButtons by rememberUpdatedState(actionButtons)
+    val currentPadRadius by rememberUpdatedState(padRadiusPx)
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { canvasSize = it }
             .testTag("virtual_gamepad_overlay")
             .semantics { contentDescription = "Multi-touch virtual fighting gamepad" }
-            .pointerInput(dpadCenter, actionButtons, padRadiusPx) {
-                val dpadPointer = mutableListOf<PointerId>()
+            .pointerInput(Unit) {
+                val dpadPointers = mutableListOf<PointerId>()
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
+                        val padCenter = currentDpadCenter
+                        val padRadius = currentPadRadius
+                        val buttons = currentActionButtons
+
                         var dirX = 0
                         var dirY = 0
                         var knob = Offset.Zero
@@ -143,31 +168,28 @@ fun VirtualGamepadOverlay(
                         var ult = false
 
                         val pressed = event.changes.filter { it.pressed }
-                        dpadPointer.retainAll { pid -> pressed.any { it.id == pid } }
+                        dpadPointers.retainAll { pid -> pressed.any { it.id == pid } }
 
                         for (change in pressed) {
                             val pos = change.position
-                            // Left half or active dpad pointer
-                            val distToPad = hypot(pos.x - dpadCenter.x, pos.y - dpadCenter.y)
-                            val isDpad = change.id in dpadPointer ||
-                                (pos.x < size.width * 0.48f && distToPad <= padRadiusPx * 1.85f)
+                            val isDpad = change.id in dpadPointers ||
+                                (pos.x < size.width * 0.45f && pos.y > size.height * 0.22f)
 
-                            if (isDpad) {
-                                if (change.id !in dpadPointer) dpadPointer.add(change.id)
-                                val dx = pos.x - dpadCenter.x
-                                val dy = pos.y - dpadCenter.y
+                            if (isDpad && padCenter != Offset.Zero) {
+                                if (change.id !in dpadPointers) dpadPointers.add(change.id)
+                                val dx = pos.x - padCenter.x
+                                val dy = pos.y - padCenter.y
                                 val mag = hypot(dx, dy).coerceAtLeast(1f)
-                                val clamped = mag.coerceAtMost(padRadiusPx * 0.72f)
+                                val clamped = mag.coerceAtMost(padRadius * 0.72f)
                                 knob = Offset((dx / mag) * clamped, (dy / mag) * clamped)
 
-                                val deadZone = padRadiusPx * 0.22f
+                                val deadZone = padRadius * 0.2f
                                 if (abs(dx) > deadZone) dirX = if (dx > 0f) 1 else -1
                                 if (abs(dy) > deadZone) dirY = if (dy > 0f) 1 else -1
                             } else {
-                                // Check action buttons (allow generous hit slop)
-                                for (btn in actionButtons) {
+                                for (btn in buttons) {
                                     val dist = hypot(pos.x - btn.center.x, pos.y - btn.center.y)
-                                    if (dist <= btn.radius * 1.32f) {
+                                    if (dist <= btn.radius * 1.4f) {
                                         when (btn.id) {
                                             "A" -> a = true
                                             "B" -> b = true
@@ -199,7 +221,6 @@ fun VirtualGamepadOverlay(
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (dpadCenter != Offset.Zero) {
-                // Virtual stick outer ring
                 drawCircle(
                     color = Color(0xFF0F131B).copy(alpha = 0.55f),
                     radius = padRadiusPx,
@@ -211,7 +232,6 @@ fun VirtualGamepadOverlay(
                     center = dpadCenter,
                     style = Stroke(width = 2.5f)
                 )
-                // Crosshair axis guides
                 drawLine(
                     color = Color.White.copy(alpha = 0.14f),
                     start = Offset(dpadCenter.x - padRadiusPx * 0.65f, dpadCenter.y),
@@ -224,7 +244,6 @@ fun VirtualGamepadOverlay(
                     end = Offset(dpadCenter.x, dpadCenter.y + padRadiusPx * 0.65f),
                     strokeWidth = 2f
                 )
-                // Stick thumb knob
                 val knobPos = dpadCenter + stickKnobOffset
                 val moving = activeInput.dirX != 0 || activeInput.dirY != 0
                 drawCircle(
@@ -240,7 +259,6 @@ fun VirtualGamepadOverlay(
                 )
             }
 
-            // Action buttons A, B, C, D, ULT
             for (btn in actionButtons) {
                 val isPressed = when (btn.id) {
                     "A" -> activeInput.holdA

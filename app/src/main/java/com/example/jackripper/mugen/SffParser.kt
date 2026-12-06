@@ -5,6 +5,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import com.example.jackripper.manifest.SpriteKey
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.CRC32
 import kotlin.math.min
 
 data class DecodedSprite(
@@ -102,7 +105,6 @@ object SffParser {
             ?: header.availableKeys.firstOrNull { it.group == 0 }
             ?: header.availableKeys.first()
 
-        // For SFFv1 shared palettes, first sprite palette might be needed
         val keysNeeded = if (header.version.startsWith("1")) {
             val first = header.availableKeys.firstOrNull()
             if (first != null) setOf(first, target) else setOf(target)
@@ -142,7 +144,6 @@ object SffParser {
             count++
             if (nextOffset <= offset) {
                 if (nextOffset != 0) {
-                    // Some SFFv1 files have out-of-order offsets
                     if (!reader.canRead(nextOffset, 32)) break
                 } else break
             }
@@ -205,7 +206,6 @@ object SffParser {
 
             var decoded: DecodedSprite? = null
             if (actualLen == 0 && prevIndex < indexedOrder.size) {
-                // Linked sprite referencing prevIndex
                 val linked = indexedOrder[prevIndex]
                 if (linked != null && (filterKeys == null || key in filterKeys)) {
                     decoded = linked.copy(key = key, xAxis = xAxis, yAxis = yAxis)
@@ -254,7 +254,6 @@ object SffParser {
     private fun parseActPalette(bytes: ByteArray): IntArray? {
         if (bytes.size < 768) return null
         val pal = IntArray(256)
-        // Standard MUGEN/Photoshop ACT files store colors in reverse order (255 down to 0)
         for (i in 0 until 256) {
             val src = (255 - i) * 3
             val r = bytes[src].toInt() and 0xFF
@@ -373,6 +372,13 @@ object SffParser {
 
     // ---------------- SFF v2 ----------------
 
+    private data class V2PaletteMeta(
+        val numCols: Int,
+        val linkIndex: Int,
+        val dataOffset: Int,
+        val dataLength: Int
+    )
+
     private data class V2SpriteMeta(
         val key: SpriteKey,
         val width: Int,
@@ -418,7 +424,8 @@ object SffParser {
             val item = reader.u16(off + 2)
             val format = reader.u8(off + 14)
             keys.add(SpriteKey(group, item))
-            if (format !in setOf(0, 2, 3, 4, 10, 11, 12)) {
+            // Format 1 is MUGEN's standard empty/invalid placeholder sprite (blank frame)
+            if (format !in setOf(0, 1, 2, 3, 4, 10, 11, 12)) {
                 unsupported.add("SFF v2 unsupported sprite format $format on ($group,$item)")
             }
         }
@@ -428,7 +435,7 @@ object SffParser {
             spriteCount = keys.size,
             paletteCount = paletteCount,
             availableKeys = keys,
-            unsupportedFormats = unsupported.toList(),
+            unsupportedFormats = unsupported.take(10),
             warnings = warnings,
             errors = if (keys.isEmpty()) listOf("SFF v2 contains 0 sprites.") else emptyList()
         )
@@ -447,33 +454,46 @@ object SffParser {
         val ldataOffset = reader.u32(52).toInt()
         val tdataOffset = reader.u32(60).toInt()
 
-        // Load palettes
-        val palettes = ArrayList<IntArray>(paletteCount)
+        // Parse palette headers & resolve linked palettes safely
+        val palMetas = ArrayList<V2PaletteMeta>(paletteCount)
         for (i in 0 until paletteCount) {
             val pOff = paletteOffset + i * 16
             if (!reader.canRead(pOff, 16)) break
-            val numCols = reader.u16(pOff + 4).coerceIn(1, 256)
-            val linkIdx = reader.u16(pOff + 6)
-            val palDataOff = reader.u32(pOff + 8).toInt()
-            val palDataLen = reader.u32(pOff + 12).toInt()
+            palMetas.add(
+                V2PaletteMeta(
+                    numCols = reader.u16(pOff + 4).coerceIn(1, 256),
+                    linkIndex = reader.u16(pOff + 6),
+                    dataOffset = reader.u32(pOff + 8).toInt(),
+                    dataLength = reader.u32(pOff + 12).toInt()
+                )
+            )
+        }
 
-            if (palDataLen == 0 && linkIdx < palettes.size) {
-                palettes.add(palettes[linkIdx])
+        val resolvedPalettes = arrayOfNulls<IntArray>(palMetas.size)
+        fun resolvePalette(index: Int, depth: Int = 0): IntArray? {
+            if (index !in palMetas.indices || depth > 12) return null
+            resolvedPalettes[index]?.let { return it }
+            val pm = palMetas[index]
+            val pal = if (pm.dataLength == 0 && pm.linkIndex != index) {
+                resolvePalette(pm.linkIndex, depth + 1)
             } else {
-                val absOff = ldataOffset + palDataOff
-                val pal = IntArray(256)
-                for (c in 0 until numCols) {
+                val absOff = ldataOffset + pm.dataOffset
+                val arr = IntArray(256)
+                for (c in 0 until pm.numCols) {
                     val cOff = absOff + c * 4
                     if (!reader.canRead(cOff, 4)) break
                     val r = reader.u8(cOff)
                     val g = reader.u8(cOff + 1)
                     val b = reader.u8(cOff + 2)
                     val a = reader.u8(cOff + 3)
-                    pal[c] = if (c == 0) Color.TRANSPARENT else Color.argb(if (a == 0) 255 else a, r, g, b)
+                    arr[c] = if (c == 0) Color.TRANSPARENT else Color.argb(if (a == 0) 255 else a, r, g, b)
                 }
-                palettes.add(pal)
+                arr
             }
+            resolvedPalettes[index] = pal
+            return pal
         }
+        for (i in palMetas.indices) resolvePalette(i)
 
         // Parse sprite table
         val metas = ArrayList<V2SpriteMeta>(spriteCount)
@@ -502,9 +522,15 @@ object SffParser {
         val result = LinkedHashMap<SpriteKey, DecodedSprite>()
 
         fun resolveSprite(index: Int, depth: Int = 0): DecodedSprite? {
-            if (index !in metas.indices || depth > 8) return null
+            if (index !in metas.indices || depth > 12) return null
             decodedByIndex[index]?.let { return it }
             val m = metas[index]
+
+            if (m.format == 1) {
+                // Format 1 = empty/invalid placeholder frame in SFF v2; keep transparent 1x1
+                return null
+            }
+
             if (m.dataLength == 0 && m.linkIndex != index) {
                 val target = resolveSprite(m.linkIndex, depth + 1) ?: return null
                 val linked = target.copy(key = m.key, xAxis = m.xAxis, yAxis = m.yAxis)
@@ -517,19 +543,17 @@ object SffParser {
             val absDataOff = baseOffset + m.dataOffset
             if (!reader.canRead(absDataOff, m.dataLength)) return null
 
-            val pal = palettes.getOrNull(m.paletteIndex)
+            val pal = resolvedPalettes.getOrNull(m.paletteIndex) ?: resolvedPalettes.firstOrNull()
             val bmp: Bitmap? = when (m.format) {
                 10, 11, 12 -> {
-                    // PNG payload (skip 4-byte uncompressed size header in SFF 2.01 if not PNG magic)
                     val pngStart = if (m.dataLength > 8 &&
                         reader.u8(absDataOff) == 0x89 &&
                         reader.u8(absDataOff + 1) == 0x50
                     ) absDataOff else absDataOff + 4
                     val pngLen = m.dataLength - (pngStart - absDataOff)
                     if (pngLen > 8 && reader.canRead(pngStart, pngLen)) {
-                        val pngBytes = reader.slice(pngStart, pngLen)
-                        BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-                            ?.let { scaleDownIfNeeded(it, maxDimension) }
+                        val rawPng = reader.slice(pngStart, pngLen)
+                        decodeSffPng(rawPng, m.format, pal, maxDimension)
                     } else null
                 }
                 0 -> {
@@ -537,19 +561,25 @@ object SffParser {
                     decodeRawV2(payload, m.width, m.height, m.colorDepth, pal, maxDimension)
                 }
                 2 -> {
-                    val payload = reader.slice(absDataOff + 4, (m.dataLength - 4).coerceAtLeast(0))
-                    val indices = decompressRle8(payload, m.width * m.height)
-                    indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    if (m.dataLength <= 4) null else {
+                        val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
+                        val indices = decompressRle8(payload, m.width * m.height)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    }
                 }
                 3 -> {
-                    val payload = reader.slice(absDataOff + 4, (m.dataLength - 4).coerceAtLeast(0))
-                    val indices = decompressRle5(payload, m.width * m.height)
-                    indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    if (m.dataLength <= 4) null else {
+                        val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
+                        val indices = decompressRle5(payload, m.width * m.height)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    }
                 }
                 4 -> {
-                    val payload = reader.slice(absDataOff + 4, (m.dataLength - 4).coerceAtLeast(0))
-                    val indices = decompressLz5(payload, m.width * m.height)
-                    indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    if (m.dataLength <= 4) null else {
+                        val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
+                        val indices = decompressLz5(payload, m.width * m.height)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                    }
                 }
                 else -> null
             }
@@ -573,6 +603,118 @@ object SffParser {
         return result
     }
 
+    /**
+     * Decodes SFF v2.0.1 PNG sprites.
+     * Crucially, format 10 (PNG8) uses an indexed PNG whose embedded PLTE chunk is often dummy/all-black
+     * because MUGEN overrides it at load time with the SFF palette. We patch PLTE + tRNS before decoding!
+     */
+    private fun decodeSffPng(
+        rawPng: ByteArray,
+        format: Int,
+        pal: IntArray?,
+        maxDimension: Int
+    ): Bitmap? {
+        if (format == 10 && pal != null && isPngSignature(rawPng)) {
+            val colorType = getPngColorType(rawPng)
+            if (colorType == 3) {
+                val patched = patchPngPlteAndTrns(rawPng, pal)
+                return BitmapFactory.decodeByteArray(patched, 0, patched.size)
+                    ?.let { scaleDownIfNeeded(it, maxDimension) }
+            } else if (colorType == 0) {
+                val grayBmp = BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size) ?: return null
+                val w = grayBmp.width
+                val h = grayBmp.height
+                val px = IntArray(w * h)
+                grayBmp.getPixels(px, 0, w, 0, 0, w, h)
+                grayBmp.recycle()
+                for (i in px.indices) {
+                    val idx = px[i] and 0xFF
+                    px[i] = pal[idx]
+                }
+                val colored = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+                return scaleDownIfNeeded(colored, maxDimension)
+            }
+        }
+        return BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size)
+            ?.let { scaleDownIfNeeded(it, maxDimension) }
+    }
+
+    private fun isPngSignature(bytes: ByteArray): Boolean {
+        return bytes.size >= 33 &&
+            (bytes[0].toInt() and 0xFF) == 0x89 &&
+            bytes[1].toInt() == 'P'.code &&
+            bytes[2].toInt() == 'N'.code &&
+            bytes[3].toInt() == 'G'.code
+    }
+
+    private fun getPngColorType(png: ByteArray): Int {
+        // IHDR starts at byte 8: len(4) + "IHDR"(4) + width(4) + height(4) + bitDepth(1) + colorType(1)
+        return if (png.size >= 26) png[25].toInt() and 0xFF else -1
+    }
+
+    private fun patchPngPlteAndTrns(png: ByteArray, pal: IntArray): ByteArray {
+        val out = ByteArrayOutputStream(png.size + 1024)
+        out.write(png, 0, 8) // PNG signature
+
+        val plteBytes = ByteArray(256 * 3)
+        val trnsBytes = ByteArray(256)
+        for (i in 0 until 256) {
+            val c = pal[i]
+            plteBytes[i * 3] = Color.red(c).toByte()
+            plteBytes[i * 3 + 1] = Color.green(c).toByte()
+            plteBytes[i * 3 + 2] = Color.blue(c).toByte()
+            trnsBytes[i] = if (i == 0) 0 else Color.alpha(c).toByte()
+        }
+
+        val buf = ByteBuffer.wrap(png).order(ByteOrder.BIG_ENDIAN)
+        var pos = 8
+        var wrotePlte = false
+
+        while (pos + 12 <= png.size) {
+            val chunkLen = buf.getInt(pos)
+            if (chunkLen < 0 || pos + 12 + chunkLen > png.size) break
+            val typeStr = String(png, pos + 4, 4, Charsets.US_ASCII)
+
+            when (typeStr) {
+                "PLTE" -> {
+                    writePngChunk(out, "PLTE", plteBytes)
+                    writePngChunk(out, "tRNS", trnsBytes)
+                    wrotePlte = true
+                }
+                "tRNS" -> {
+                    // Already emitted right after PLTE
+                }
+                "IDAT" -> {
+                    if (!wrotePlte) {
+                        writePngChunk(out, "PLTE", plteBytes)
+                        writePngChunk(out, "tRNS", trnsBytes)
+                        wrotePlte = true
+                    }
+                    out.write(png, pos, 12 + chunkLen)
+                }
+                else -> {
+                    out.write(png, pos, 12 + chunkLen)
+                }
+            }
+            pos += 12 + chunkLen
+            if (typeStr == "IEND") break
+        }
+        return out.toByteArray()
+    }
+
+    private fun writePngChunk(out: ByteArrayOutputStream, type: String, data: ByteArray) {
+        val typeBytes = type.toByteArray(Charsets.US_ASCII)
+        val lenBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(data.size).array()
+        out.write(lenBuf)
+        out.write(typeBytes)
+        out.write(data)
+        val crc = CRC32()
+        crc.update(typeBytes)
+        crc.update(data)
+        val crcBuf = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(crc.value.toInt()).array()
+        out.write(crcBuf)
+    }
+
     private fun decodeRawV2(
         payload: ByteArray,
         w: Int,
@@ -583,6 +725,18 @@ object SffParser {
     ): Bitmap? {
         return when (depth) {
             8 -> indicesToBitmap(payload, w, h, pal, maxDimension)
+            24 -> {
+                if (payload.size < w * h * 3) return null
+                val pixels = IntArray(w * h)
+                for (i in pixels.indices) {
+                    val o = i * 3
+                    val r = payload[o].toInt() and 0xFF
+                    val g = payload[o + 1].toInt() and 0xFF
+                    val b = payload[o + 2].toInt() and 0xFF
+                    pixels[i] = Color.rgb(r, g, b)
+                }
+                scaleDownIfNeeded(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), maxDimension)
+            }
             32 -> {
                 if (payload.size < w * h * 4) return null
                 val pixels = IntArray(w * h)
@@ -647,7 +801,7 @@ object SffParser {
             if (s >= src.size) break
             val dl = src[s++].toInt() and 0xFF
             val color: Int
-            var runLen = rl and 0x7F
+            val runLen = rl and 0x7F
             if ((dl and 0x80) != 0) {
                 if (s >= src.size) break
                 color = src[s++].toInt() and 0xFF
@@ -655,14 +809,15 @@ object SffParser {
                 color = 0
             }
             val dataLen = dl and 0x7F
-            repeat(runLen) {
-                if (d < outLen) out[d++] = color.toByte()
+            val runEnd = min(d + runLen, outLen)
+            while (d < runEnd) {
+                out[d++] = color.toByte()
             }
             for (k in 0 until dataLen) {
                 if (s >= src.size || d >= outLen) break
                 val packed = src[s++].toInt() and 0xFF
                 val c = packed and 0x1F
-                val count = (packed shr 5) + 1
+                val count = (packed ushr 5) + 1
                 val end = min(d + count, outLen)
                 while (d < end) out[d++] = c.toByte()
             }
@@ -670,21 +825,29 @@ object SffParser {
         return out
     }
 
+    /**
+     * Exact Elecbyte SFF v2 LZ5 decoder:
+     * Control byte bits (LSB -> MSB):
+     *   0 = RLE packet: 5-bit color (b & 0x1F), 3-bit count (b >> 5; if 0 then next byte + 8)
+     *   1 = LZ packet:
+     *       if (b1 & 0x3F) == 0 -> Long LZ: offset = (((b1 & 0xC0) << 2) | next) + 1, len = next2 + 3
+     *       else -> Short LZ: len = (b1 & 0x3F) + 1, top 2 bits recycled into 8-bit offset every 4 packets
+     */
     private fun decompressLz5(src: ByteArray, outLen: Int): ByteArray {
         val out = ByteArray(outLen)
         var s = 0
         var d = 0
-        var recycle = 0
-        var recycleShift = 0
+        var recycled = 0
+        var recycleCount = 0
+
         while (s < src.size && d < outLen) {
             val ctrl = src[s++].toInt() and 0xFF
             for (bit in 0 until 8) {
                 if (s >= src.size || d >= outLen) break
                 val isLz = (ctrl and (1 shl bit)) != 0
                 if (!isLz) {
-                    // RLE packet
                     val b = src[s++].toInt() and 0xFF
-                    var count = b shr 5
+                    var count = b ushr 5
                     val color = (b and 0x1F).toByte()
                     if (count == 0) {
                         if (s >= src.size) break
@@ -693,27 +856,27 @@ object SffParser {
                     val end = min(d + count, outLen)
                     while (d < end) out[d++] = color
                 } else {
-                    // LZ packet
                     val b1 = src[s++].toInt() and 0xFF
-                    var len = b1 shr 5
+                    val low6 = b1 and 0x3F
+                    var len: Int
                     var offset: Int
-                    if (len == 0) {
-                        if (s >= src.size) break
+                    if (low6 == 0) {
+                        if (s + 1 >= src.size) break
                         val b2 = src[s++].toInt() and 0xFF
-                        if (s >= src.size) break
-                        len = (src[s++].toInt() and 0xFF) + 8
-                        offset = b2 + 1
+                        val b3 = src[s++].toInt() and 0xFF
+                        offset = (((b1 and 0xC0) shl 2) or b2) + 1
+                        len = b3 + 3
                     } else {
-                        val lowBits = b1 and 0x1F
-                        recycle = (recycle shl 3) or ((b1 shr 5) and 0x07)
-                        recycleShift += 3
-                        if (recycleShift < 8) {
-                            if (s >= src.size) break
-                            val next = src[s++].toInt() and 0xFF
-                            offset = ((lowBits shl 8) or next) + 1
+                        len = low6 + 1
+                        recycled = (recycled shl 2) or (b1 ushr 6)
+                        recycleCount++
+                        if (recycleCount == 4) {
+                            offset = (recycled and 0xFF) + 1
+                            recycled = 0
+                            recycleCount = 0
                         } else {
-                            recycleShift = 0
-                            offset = lowBits + 1
+                            if (s >= src.size) break
+                            offset = (src[s++].toInt() and 0xFF) + 1
                         }
                     }
                     var copyPos = d - offset

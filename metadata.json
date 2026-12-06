@@ -1,0 +1,6 @@
+{
+  "name": "Jack Ripper",
+  "description": "Modular 2D anime fighting engine and controller inspired by MUGEN",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

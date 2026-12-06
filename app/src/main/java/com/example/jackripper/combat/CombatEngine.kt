@@ -1,0 +1,881 @@
+package com.example.jackripper.combat
+
+import com.example.jackripper.animation.AnimationSystem
+import com.example.jackripper.audio.AudioManager
+import com.example.jackripper.input.CommandBuffer
+import com.example.jackripper.input.InputState
+import com.example.jackripper.manifest.CharacterManifest
+import com.example.jackripper.manifest.ClsnBox
+import com.example.jackripper.manifest.HitDefSpec
+import com.example.jackripper.manifest.SpriteKey
+import com.example.jackripper.manifest.StateController
+import com.example.jackripper.manifest.StateControllerType
+import com.example.jackripper.manifest.TriggerCondition
+import kotlin.math.abs
+
+class CombatEngine(
+    p1Manifest: CharacterManifest,
+    p2Manifest: CharacterManifest,
+    private val matchMode: MatchMode,
+    private val audioManager: AudioManager
+) {
+    companion object {
+        const val STAGE_HALF_WIDTH = 340f
+        const val FLOOR_Y = 0f
+        const val PUSH_WIDTH = 30f
+        const val INITIAL_ROUND_SECONDS = 99
+        const val TICKS_PER_SECOND = 60
+    }
+
+    private val p1 = FighterRuntime(
+        slot = 1,
+        manifest = p1Manifest,
+        x = -125f,
+        y = FLOOR_Y,
+        facing = 1,
+        hp = p1Manifest.stats.life,
+        trailHp = p1Manifest.stats.life.toFloat(),
+        maxHp = p1Manifest.stats.life,
+        maxPower = p1Manifest.stats.power
+    )
+
+    private val p2 = FighterRuntime(
+        slot = 2,
+        manifest = p2Manifest,
+        x = 125f,
+        y = FLOOR_Y,
+        facing = -1,
+        hp = p2Manifest.stats.life,
+        trailHp = p2Manifest.stats.life.toFloat(),
+        maxHp = p2Manifest.stats.life,
+        maxPower = p2Manifest.stats.power
+    )
+
+    private val p1CmdBuffer = CommandBuffer()
+    private val p2CmdBuffer = CommandBuffer()
+    private val aiController = CombatAiController()
+
+    private val projectiles = mutableListOf<ActiveProjectile>()
+    private val sparks = mutableListOf<HitSparkEffect>()
+
+    private var tickCount = 0L
+    private var roundNumber = 1
+    private var phase = if (matchMode == MatchMode.TRAINING) RoundPhase.FIGHT else RoundPhase.ROUND_INTRO
+    private var phaseTicks = 0
+    private var timerTicks = INITIAL_ROUND_SECONDS * TICKS_PER_SECOND
+    private var totalMatchTicks = 0
+    private var nextProjectileId = 1
+    private var nextSparkId = 1
+    private var winnerSlot: Int? = null
+    private var trainingRefillDelay = 0
+
+    fun stepTick(player1Input: InputState, player2Input: InputState? = null): BattleRenderSnapshot {
+        tickCount++
+        phaseTicks++
+        if (phase == RoundPhase.FIGHT) {
+            totalMatchTicks++
+        }
+
+        // Smooth delayed damage trail
+        p1.trailHp = (p1.trailHp - 2.5f).coerceAtLeast(p1.hp.toFloat())
+        p2.trailHp = (p2.trailHp - 2.5f).coerceAtLeast(p2.hp.toFloat())
+
+        when (phase) {
+            RoundPhase.ROUND_INTRO -> {
+                stepIdleOnly(p1)
+                stepIdleOnly(p2)
+                if (phaseTicks >= 95) {
+                    phase = RoundPhase.FIGHT
+                    phaseTicks = 0
+                }
+            }
+
+            RoundPhase.FIGHT -> {
+                val p2In = player2Input ?: if (matchMode == MatchMode.VS_CPU) {
+                    aiController.nextInput(p2, p1)
+                } else {
+                    InputState()
+                }
+
+                p1CmdBuffer.record(tickCount, player1Input, p1.facing)
+                p2CmdBuffer.record(tickCount, p2In, p2.facing)
+
+                stepFighter(p1, p2, player1Input, p1CmdBuffer)
+                stepFighter(p2, p1, p2In, p2CmdBuffer)
+
+                resolvePushCollision()
+                stepProjectiles()
+                resolveCombatCollisions()
+                stepSparks()
+
+                if (matchMode == MatchMode.TRAINING) {
+                    if (p2.hp <= 0 || (p2.moveType != "H" && p2.hp < p2.maxHp)) {
+                        trainingRefillDelay++
+                        if (trainingRefillDelay > 90) {
+                            p2.hp = p2.maxHp
+                            p1.comboCounter = 0
+                            trainingRefillDelay = 0
+                        }
+                    } else {
+                        trainingRefillDelay = 0
+                    }
+                    p1.power = p1.maxPower
+                } else {
+                    timerTicks = (timerTicks - 1).coerceAtLeast(0)
+                    checkRoundEnd()
+                }
+            }
+
+            RoundPhase.ROUND_OVER -> {
+                stepPostRoundFighter(p1)
+                stepPostRoundFighter(p2)
+                stepSparks()
+                if (phaseTicks >= 120) {
+                    if (p1.roundsWon >= 2 || p2.roundsWon >= 2 || roundNumber >= 3) {
+                        winnerSlot = when {
+                            p1.roundsWon > p2.roundsWon -> 1
+                            p2.roundsWon > p1.roundsWon -> 2
+                            else -> 0
+                        }
+                        phase = RoundPhase.MATCH_OVER
+                        phaseTicks = 0
+                    } else {
+                        roundNumber++
+                        resetForNextRound()
+                    }
+                }
+            }
+
+            RoundPhase.MATCH_OVER -> {
+                stepPostRoundFighter(p1)
+                stepPostRoundFighter(p2)
+                stepSparks()
+            }
+        }
+
+        return buildSnapshot()
+    }
+
+    fun buildMatchResult(): MatchResultSummary {
+        val resolvedWinner = winnerSlot ?: when {
+            p1.roundsWon > p2.roundsWon -> 1
+            p2.roundsWon > p1.roundsWon -> 2
+            p1.hp >= p2.hp -> 1
+            else -> 2
+        }
+        return MatchResultSummary(
+            p1Id = p1.manifest.id,
+            p2Id = p2.manifest.id,
+            p1Name = p1.manifest.metadata.displayName,
+            p2Name = p2.manifest.metadata.displayName,
+            winnerSlot = resolvedWinner,
+            p1RoundsWon = p1.roundsWon,
+            p2RoundsWon = p2.roundsWon,
+            p1DamageDealt = p1.damageDealt,
+            p2DamageDealt = p2.damageDealt,
+            p1HitsLanded = p1.hitsLanded,
+            p2HitsLanded = p2.hitsLanded,
+            p1RemainingHp = p1.hp,
+            p2RemainingHp = p2.hp,
+            elapsedSeconds = totalMatchTicks / TICKS_PER_SECOND
+        )
+    }
+
+    private fun resetForNextRound() {
+        p1.x = -125f
+        p1.y = FLOOR_Y
+        p1.velX = 0f
+        p1.velY = 0f
+        p1.facing = 1
+        p1.hp = p1.maxHp
+        p1.trailHp = p1.maxHp.toFloat()
+        enterState(p1, 0)
+
+        p2.x = 125f
+        p2.y = FLOOR_Y
+        p2.velX = 0f
+        p2.velY = 0f
+        p2.facing = -1
+        p2.hp = p2.maxHp
+        p2.trailHp = p2.maxHp.toFloat()
+        enterState(p2, 0)
+
+        projectiles.clear()
+        sparks.clear()
+        p1CmdBuffer.clear()
+        p2CmdBuffer.clear()
+        timerTicks = INITIAL_ROUND_SECONDS * TICKS_PER_SECOND
+        phase = RoundPhase.ROUND_INTRO
+        phaseTicks = 0
+    }
+
+    private fun checkRoundEnd() {
+        if (p1.hp <= 0 || p2.hp <= 0 || timerTicks <= 0) {
+            when {
+                p1.hp <= 0 && p2.hp <= 0 -> {
+                    p1.roundsWon++
+                    p2.roundsWon++
+                    enterState(p1, 5150)
+                    enterState(p2, 5150)
+                }
+                p2.hp <= 0 -> {
+                    p1.roundsWon++
+                    enterState(p2, 5150)
+                    enterState(p1, 180)
+                }
+                p1.hp <= 0 -> {
+                    p2.roundsWon++
+                    enterState(p1, 5150)
+                    enterState(p2, 180)
+                }
+                else -> {
+                    // Time over
+                    val p1Pct = p1.hp.toFloat() / p1.maxHp
+                    val p2Pct = p2.hp.toFloat() / p2.maxHp
+                    if (p1Pct >= p2Pct) {
+                        p1.roundsWon++
+                        enterState(p1, 180)
+                    } else {
+                        p2.roundsWon++
+                        enterState(p2, 180)
+                    }
+                }
+            }
+            audioManager.playKoSignal()
+            phase = RoundPhase.ROUND_OVER
+            phaseTicks = 0
+        }
+    }
+
+    private fun stepIdleOnly(f: FighterRuntime) {
+        f.animState = AnimationSystem.step(f.manifest.animations, f.animState)
+    }
+
+    private fun stepPostRoundFighter(f: FighterRuntime) {
+        if (f.y < FLOOR_Y || f.velY != 0f) {
+            f.velY += f.manifest.stats.yAccel
+            f.x += f.velX
+            f.y += f.velY
+            if (f.y >= FLOOR_Y) {
+                f.y = FLOOR_Y
+                f.velX = 0f
+                f.velY = 0f
+            }
+        }
+        f.animState = AnimationSystem.step(f.manifest.animations, f.animState)
+    }
+
+    private fun stepFighter(
+        f: FighterRuntime,
+        opp: FighterRuntime,
+        input: InputState,
+        cmdBuffer: CommandBuffer
+    ) {
+        if (f.hitPauseTicks > 0) {
+            f.hitPauseTicks--
+            return
+        }
+
+        // Update facing when grounded & controllable
+        if (f.y >= FLOOR_Y && f.ctrl && f.moveType != "H") {
+            f.facing = if (opp.x >= f.x) 1 else -1
+        }
+
+        // Hitstun countdown
+        if (f.moveType == "H") {
+            f.hitStunTicks--
+            if (f.hitStunTicks <= 0 && f.y >= FLOOR_Y) {
+                opp.comboCounter = 0
+                enterState(f, 0)
+            }
+        }
+
+        // Check player input actions if controllable
+        if (f.ctrl && f.moveType != "H") {
+            val handledAttack = handleAttackInput(f, input, cmdBuffer)
+            if (!handledAttack) {
+                handleMovementInput(f, input)
+            }
+        }
+
+        // Run CNS state controllers for current state
+        runStateControllers(f, cmdBuffer)
+
+        // Apply physics
+        when {
+            f.y < FLOOR_Y || f.stateType == "A" || f.physics == "A" -> {
+                f.velY += f.manifest.stats.yAccel
+                f.x += f.velX
+                f.y += f.velY
+                if (f.y >= FLOOR_Y) {
+                    f.y = FLOOR_Y
+                    f.velY = 0f
+                    f.velX = 0f
+                    if (f.moveType == "H") {
+                        f.hitStunTicks = f.hitStunTicks.coerceAtMost(12)
+                    } else {
+                        enterState(f, 0)
+                    }
+                }
+            }
+            else -> {
+                f.x += f.velX
+                if (f.stateId !in listOf(20, 21)) {
+                    val friction = if (f.stateType == "C") f.manifest.stats.crouchFriction else f.manifest.stats.standFriction
+                    f.velX *= friction
+                    if (abs(f.velX) < 0.05f) f.velX = 0f
+                }
+            }
+        }
+
+        // Clamp stage bounds
+        f.x = f.x.coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+
+        // Advance animation
+        f.animState = AnimationSystem.step(f.manifest.animations, f.animState)
+        f.stateTime++
+
+        // Auto-return to idle/crouch when a finite attack/action finishes if no CNS ChangeState fired
+        val curAction = AnimationSystem.resolveAction(f.manifest.animations, f.animState.actionId)
+        val hasLoop = curAction != null && curAction.frames.lastOrNull()?.durationTicks == -1
+        if (f.stateId >= 200 && f.moveType != "H" && f.animState.loopCompleted && !hasLoop) {
+            if (f.y < FLOOR_Y) {
+                enterState(f, 50)
+            } else {
+                enterState(f, 0)
+            }
+        }
+    }
+
+    private fun handleAttackInput(
+        f: FighterRuntime,
+        input: InputState,
+        cmdBuffer: CommandBuffer
+    ): Boolean {
+        val moves = f.manifest.moveset
+        val isAir = f.y < FLOOR_Y
+        val isCrouch = !isAir && input.dirY > 0
+
+        // 1. Check character CMD triggers first for motion inputs
+        for (trig in f.manifest.commandTriggers) {
+            if (trig.minPower > f.power) continue
+            if (trig.requiredStateType == "A" && !isAir) continue
+            if (trig.requiredStateType == "S" && isAir) continue
+            val def = f.manifest.commands.firstOrNull { it.name == trig.commandName } ?: continue
+            if (def.steps.size > 1 && cmdBuffer.matches(def, tickCount)) {
+                f.power = (f.power - trig.minPower).coerceAtLeast(0)
+                enterState(f, trig.targetState)
+                return true
+            }
+        }
+
+        // 2. Direct Virtual Gamepad buttons: A, B, C, D, ULT
+        val targetState: Int? = when {
+            input.justUlt && f.power >= 1000 -> {
+                f.power = (f.power - 1000).coerceAtLeast(0)
+                moves.attackUlt ?: moves.attackD ?: moves.attackC ?: 200
+            }
+            input.justD -> moves.attackD ?: moves.attackC ?: moves.attackB ?: 200
+            input.justC -> moves.attackC ?: moves.attackB ?: 200
+            input.justB -> if (isAir) moves.airAttack else if (isCrouch) moves.crouchAttack else moves.attackB
+            input.justA -> if (isAir) moves.airAttack else if (isCrouch) moves.crouchAttack else moves.attackA
+            else -> null
+        }
+
+        if (targetState != null) {
+            enterState(f, targetState)
+            return true
+        }
+        return false
+    }
+
+    private fun handleMovementInput(f: FighterRuntime, input: InputState) {
+        if (f.y < FLOOR_Y) return // In air, keep jump momentum
+
+        val relX = input.dirX * f.facing
+        if (input.dirY < 0) {
+            // Jump
+            enterState(f, 40)
+            f.velY = f.manifest.stats.jumpNeuY
+            f.velX = when {
+                relX > 0 -> f.manifest.stats.jumpFwdX * f.facing
+                relX < 0 -> f.manifest.stats.jumpBackX * f.facing
+                else -> 0f
+            }
+            f.y = FLOOR_Y - 1f
+            f.stateType = "A"
+            f.physics = "A"
+            return
+        }
+
+        if (input.dirY > 0) {
+            if (f.stateId != 11) enterState(f, 11)
+            f.velX = 0f
+            f.stateType = "C"
+            return
+        }
+
+        when {
+            relX > 0 -> {
+                if (f.stateId != 20) enterState(f, 20)
+                f.velX = f.manifest.stats.walkFwd * f.facing
+            }
+            relX < 0 -> {
+                if (f.stateId != 21) enterState(f, 21)
+                f.velX = f.manifest.stats.walkBack * f.facing
+            }
+            else -> {
+                if (f.stateId != 0) enterState(f, 0)
+                f.velX = 0f
+            }
+        }
+    }
+
+    private fun runStateControllers(f: FighterRuntime, cmdBuffer: CommandBuffer) {
+        val stateDef = f.manifest.states[f.stateId] ?: return
+        stateDef.controllers.forEachIndexed { idx, ctrl ->
+            if (!evaluateTriggers(f, ctrl, cmdBuffer)) return@forEachIndexed
+
+            when (ctrl.type) {
+                StateControllerType.CHANGE_ANIM -> {
+                    val animId = ctrl.intValue ?: return@forEachIndexed
+                    if (f.animState.actionId != animId) {
+                        f.animState = AnimationSystem.reset(animId)
+                    }
+                }
+                StateControllerType.VEL_SET -> {
+                    if (idx !in f.executedControllersInState || ctrl.triggers.any { grp -> grp.any { it.timeEquals != null } }) {
+                        ctrl.floatX?.let { f.velX = it * f.facing }
+                        ctrl.floatY?.let { f.velY = it }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.VEL_ADD -> {
+                    ctrl.floatX?.let { f.velX += it * f.facing }
+                    ctrl.floatY?.let { f.velY += it }
+                }
+                StateControllerType.POS_ADD -> {
+                    if (idx !in f.executedControllersInState) {
+                        ctrl.floatX?.let { f.x += it * f.facing }
+                        ctrl.floatY?.let { f.y += it }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.CTRL_SET -> {
+                    ctrl.boolValue?.let { f.ctrl = it }
+                }
+                StateControllerType.STATE_TYPE_SET -> {
+                    ctrl.stringValue?.firstOrNull()?.uppercase()?.let { f.stateType = it }
+                }
+                StateControllerType.POWER_ADD -> {
+                    if (idx !in f.executedControllersInState) {
+                        f.power = (f.power + (ctrl.intValue ?: 0)).coerceIn(0, f.maxPower)
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.PLAY_SND -> {
+                    if (idx !in f.executedControllersInState) {
+                        ctrl.spriteKey?.let { key ->
+                            audioManager.playCharacterSound("p${f.slot}", key)
+                        }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.HIT_DEF -> {
+                    if (idx !in f.executedControllersInState && ctrl.hitDef != null) {
+                        f.activeHitDef = ctrl.hitDef
+                        f.hitConnectedInState = false
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.PROJECTILE -> {
+                    val proj = ctrl.projectile
+                    val key = "${f.stateId}:$idx"
+                    if (proj != null && key !in f.firedProjectilesInState) {
+                        f.firedProjectilesInState.add(key)
+                        projectiles.add(
+                            ActiveProjectile(
+                                id = nextProjectileId++,
+                                ownerSlot = f.slot,
+                                animId = proj.projAnim,
+                                animState = AnimationSystem.reset(proj.projAnim),
+                                x = f.x + proj.offsetX * f.facing,
+                                y = f.y + proj.offsetY,
+                                velX = proj.velX * f.facing,
+                                velY = proj.velY,
+                                facing = f.facing,
+                                scaleX = proj.scaleX,
+                                scaleY = proj.scaleY,
+                                removeOnHit = proj.removeOnHit,
+                                hitDef = proj.hitDef
+                            )
+                        )
+                    }
+                }
+                StateControllerType.CHANGE_STATE, StateControllerType.SELF_STATE -> {
+                    val nextId = ctrl.intValue ?: return@forEachIndexed
+                    if (nextId != f.stateId) {
+                        enterState(f, nextId)
+                        return
+                    }
+                }
+                StateControllerType.HIT_VEL_SET -> {
+                    if (idx !in f.executedControllersInState) {
+                        ctrl.floatX?.let { f.velX = it * f.facing }
+                        ctrl.floatY?.let { f.velY = it }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.UNSUPPORTED -> Unit
+            }
+        }
+    }
+
+    private fun evaluateTriggers(
+        f: FighterRuntime,
+        ctrl: StateController,
+        cmdBuffer: CommandBuffer
+    ): Boolean {
+        if (ctrl.triggers.isEmpty()) return f.stateTime == 0
+        val currentAction = AnimationSystem.resolveAction(f.manifest.animations, f.animState.actionId)
+        val totalAnimTicks = currentAction?.frames?.sumOf { it.durationTicks.coerceAtLeast(1) } ?: 1
+        val remainingAnimTicks = (totalAnimTicks - f.animState.totalTicksInAction).coerceAtLeast(0)
+
+        return ctrl.triggers.any { andGroup ->
+            andGroup.all { cond -> checkCondition(f, cond, remainingAnimTicks, cmdBuffer) }
+        }
+    }
+
+    private fun checkCondition(
+        f: FighterRuntime,
+        cond: TriggerCondition,
+        remainingAnimTicks: Int,
+        cmdBuffer: CommandBuffer
+    ): Boolean {
+        cond.timeEquals?.let { if (f.stateTime != it) return false }
+        cond.timeGreaterOrEqual?.let { if (f.stateTime < it) return false }
+        cond.animTimeEquals?.let { target ->
+            if (target == 0 && !f.animState.loopCompleted && remainingAnimTicks > 0) return false
+            if (target < 0 && remainingAnimTicks != -target) return false
+        }
+        cond.animElemEquals?.let { elem ->
+            if (f.animState.frameIndex + 1 != elem || f.animState.tickInFrame != 0) return false
+        }
+        cond.commandEquals?.let { name ->
+            val def = f.manifest.commands.firstOrNull { it.name == name } ?: return false
+            if (!cmdBuffer.matches(def, tickCount)) return false
+        }
+        cond.velYGreaterOrEqual?.let { if (f.velY < it) return false }
+        cond.posYGreaterOrEqual?.let { if (f.y < it) return false }
+        if (cond.requireMoveContact && !f.hitConnectedInState) return false
+        if (cond.requireMoveHit && !f.hitConnectedInState) return false
+        cond.minPower?.let { if (f.power < it) return false }
+        cond.stateTypeEquals?.let { if (f.stateType != it) return false }
+        cond.requireCtrl?.let { if (f.ctrl != it) return false }
+        return true
+    }
+
+    private fun enterState(f: FighterRuntime, newStateId: Int) {
+        val def = f.manifest.states[newStateId]
+        f.stateId = newStateId
+        f.stateTime = 0
+        f.activeHitDef = null
+        f.hitConnectedInState = false
+        f.firedProjectilesInState.clear()
+        f.executedControllersInState.clear()
+
+        if (def != null) {
+            f.stateType = def.type
+            f.moveType = def.moveType
+            f.physics = def.physics
+            f.ctrl = when {
+                def.ctrl != null -> def.ctrl != 0
+                newStateId in listOf(0, 10, 11, 12, 20, 21, 50) -> true
+                else -> false
+            }
+            def.velSetX?.let { f.velX = it * f.facing }
+            def.velSetY?.let { f.velY = it }
+            if (def.powerAdd != 0) {
+                f.power = (f.power + def.powerAdd).coerceIn(0, f.maxPower)
+            }
+            val animId = def.anim ?: newStateId
+            f.animState = AnimationSystem.reset(animId)
+        } else {
+            f.stateType = if (f.y < FLOOR_Y) "A" else if (newStateId in listOf(10, 11, 12)) "C" else "S"
+            f.moveType = when {
+                newStateId >= 5000 -> "H"
+                newStateId >= 200 -> "A"
+                else -> "I"
+            }
+            f.ctrl = newStateId in listOf(0, 10, 11, 12, 20, 21, 50)
+            f.animState = AnimationSystem.reset(newStateId)
+        }
+
+        // Ensure attack states without explicit CNS HitDef still connect cleanly if AIR has Clsn1!
+        if (newStateId >= 200 && f.moveType == "A" && f.activeHitDef == null &&
+            def?.controllers?.none { it.type == StateControllerType.HIT_DEF } != false
+        ) {
+            val baseDmg = when {
+                newStateId >= 3000 -> 140
+                newStateId >= 1000 -> 85
+                newStateId >= 220 -> 65
+                else -> 40
+            }
+            f.activeHitDef = HitDefSpec(damage = baseDmg)
+        }
+    }
+
+    private fun resolvePushCollision() {
+        if (abs(p1.y - p2.y) > 45f) return
+        val dist = p2.x - p1.x
+        val minDist = PUSH_WIDTH
+        if (abs(dist) < minDist) {
+            val push = (minDist - abs(dist)) * 0.5f
+            if (dist >= 0f) {
+                p1.x = (p1.x - push).coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+                p2.x = (p2.x + push).coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+            } else {
+                p1.x = (p1.x + push).coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+                p2.x = (p2.x - push).coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+            }
+        }
+    }
+
+    private fun stepProjectiles() {
+        val iter = projectiles.iterator()
+        while (iter.hasNext()) {
+            val p = iter.next()
+            val owner = if (p.ownerSlot == 1) p1 else p2
+            val newX = p.x + p.velX
+            val newY = p.y + p.velY
+            val newAnim = AnimationSystem.step(owner.manifest.animations, p.animState)
+            if (abs(newX) > STAGE_HALF_WIDTH + 100f || (p.hasHit && p.removeOnHit)) {
+                iter.remove()
+            } else {
+                val idx = projectiles.indexOf(p)
+                if (idx >= 0) {
+                    projectiles[idx] = p.copy(x = newX, y = newY, animState = newAnim)
+                }
+            }
+        }
+    }
+
+    private fun resolveCombatCollisions() {
+        val p1Hit = getWorldHitboxes(p1)
+        val p2Hurt = getWorldHurtboxes(p2)
+        val p2Hit = getWorldHitboxes(p2)
+        val p1Hurt = getWorldHurtboxes(p1)
+
+        val p1ActiveDef = p1.activeHitDef
+        if (p1ActiveDef != null && !p1.hitConnectedInState && boxesIntersect(p1Hit, p2Hurt)) {
+            val hitPt = midpoint(p1Hit.first(), p2Hurt.first())
+            applyHit(attacker = p1, defender = p2, hitDef = p1ActiveDef, sparkX = hitPt.first, sparkY = hitPt.second)
+            p1.hitConnectedInState = true
+        }
+
+        val p2ActiveDef = p2.activeHitDef
+        if (p2ActiveDef != null && !p2.hitConnectedInState && boxesIntersect(p2Hit, p1Hurt)) {
+            val hitPt = midpoint(p2Hit.first(), p1Hurt.first())
+            applyHit(attacker = p2, defender = p1, hitDef = p2ActiveDef, sparkX = hitPt.first, sparkY = hitPt.second)
+            p2.hitConnectedInState = true
+        }
+
+        // Projectile collisions
+        for (i in projectiles.indices) {
+            val proj = projectiles[i]
+            if (proj.hasHit && proj.removeOnHit) continue
+            val owner = if (proj.ownerSlot == 1) p1 else p2
+            val target = if (proj.ownerSlot == 1) p2 else p1
+            val targetHurt = if (proj.ownerSlot == 1) p2Hurt else p1Hurt
+
+            val projFrame = AnimationSystem.currentFrame(owner.manifest.animations, proj.animState)
+            val projBoxes = if (projFrame != null && projFrame.hitboxes.isNotEmpty()) {
+                toWorldBoxes(projFrame.hitboxes, proj.x, proj.y, proj.facing, proj.scaleX, proj.scaleY)
+            } else {
+                listOf(ClsnBox(proj.x - 18f, proj.y - 18f, proj.x + 18f, proj.y + 18f))
+            }
+
+            if (boxesIntersect(projBoxes, targetHurt)) {
+                applyHit(owner, target, proj.hitDef, proj.x, proj.y)
+                projectiles[i] = proj.copy(hasHit = true)
+            }
+        }
+    }
+
+    private fun applyHit(
+        attacker: FighterRuntime,
+        defender: FighterRuntime,
+        hitDef: HitDefSpec,
+        sparkX: Float,
+        sparkY: Float
+    ) {
+        val isGuarding = defender.ctrl &&
+            defender.moveType != "H" &&
+            defender.stateId == 21 // Walking back = MUGEN guard hold
+
+        if (isGuarding) {
+            val chip = hitDef.guardDamage.coerceAtLeast(1)
+            defender.hp = (defender.hp - chip).coerceAtLeast(1)
+            defender.velX = hitDef.groundVelX * 0.6f * attacker.facing
+            defender.hitPauseTicks = hitDef.guardPauseTime
+            attacker.hitPauseTicks = hitDef.guardPauseTime
+            defender.power = (defender.power + 40).coerceAtMost(defender.maxPower)
+            hitDef.guardSound?.let { audioManager.playCharacterSound("p${attacker.slot}", it) }
+                ?: audioManager.playSynthGuard()
+            sparks.add(HitSparkEffect(nextSparkId++, sparkX, sparkY, isGuard = true, ticksRemaining = 12, maxTicks = 12))
+            return
+        }
+
+        val atkScale = attacker.manifest.stats.attack / 100f
+        val defScale = (100f / defender.manifest.stats.defence.coerceAtLeast(25))
+        val rawDmg = (hitDef.damage * atkScale * defScale).toInt().coerceAtLeast(5)
+
+        defender.hp = (defender.hp - rawDmg).coerceAtLeast(0)
+        attacker.damageDealt += rawDmg
+        attacker.hitsLanded += 1
+        attacker.comboCounter += 1
+        attacker.power = (attacker.power + 110).coerceAtMost(attacker.maxPower)
+        defender.power = (defender.power + 60).coerceAtMost(defender.maxPower)
+
+        attacker.hitPauseTicks = hitDef.hitPauseTime
+        defender.hitPauseTicks = hitDef.hitPauseTime
+
+        val airHit = defender.y < FLOOR_Y || hitDef.fall || hitDef.groundVelY < -0.5f
+        enterState(defender, if (airHit) 5050 else 5000)
+        defender.moveType = "H"
+        defender.ctrl = false
+        defender.hitStunTicks = if (airHit) hitDef.airHitTime.coerceAtLeast(18) else hitDef.groundHitTime.coerceAtLeast(14)
+
+        if (airHit) {
+            defender.velX = abs(hitDef.airVelX) * attacker.facing
+            defender.velY = hitDef.airVelY.coerceAtMost(-2.5f)
+            defender.stateType = "A"
+            defender.physics = "A"
+        } else {
+            defender.velX = abs(hitDef.groundVelX) * attacker.facing
+            defender.velY = hitDef.groundVelY
+        }
+
+        hitDef.hitSound?.let { audioManager.playCharacterSound("p${attacker.slot}", it) }
+            ?: audioManager.playSynthHit(heavy = hitDef.damage >= 60)
+
+        sparks.add(HitSparkEffect(nextSparkId++, sparkX, sparkY, isGuard = false, ticksRemaining = 14, maxTicks = 14))
+    }
+
+    private fun stepSparks() {
+        val iter = sparks.iterator()
+        while (iter.hasNext()) {
+            val s = iter.next()
+            if (s.ticksRemaining <= 1) iter.remove()
+            else {
+                val idx = sparks.indexOf(s)
+                if (idx >= 0) sparks[idx] = s.copy(ticksRemaining = s.ticksRemaining - 1)
+            }
+        }
+    }
+
+    private fun getWorldHitboxes(f: FighterRuntime): List<ClsnBox> {
+        val frame = AnimationSystem.currentFrame(f.manifest.animations, f.animState) ?: return emptyList()
+        if (frame.hitboxes.isEmpty()) return emptyList()
+        return toWorldBoxes(frame.hitboxes, f.x, f.y, f.facing, f.manifest.stats.xScale, f.manifest.stats.yScale)
+    }
+
+    private fun getWorldHurtboxes(f: FighterRuntime): List<ClsnBox> {
+        val frame = AnimationSystem.currentFrame(f.manifest.animations, f.animState)
+        if (frame != null && frame.hurtboxes.isNotEmpty()) {
+            return toWorldBoxes(frame.hurtboxes, f.x, f.y, f.facing, f.manifest.stats.xScale, f.manifest.stats.yScale)
+        }
+        val halfW = (f.manifest.stats.groundFront + f.manifest.stats.groundBack) * 0.55f
+        val h = if (f.stateType == "C") f.manifest.stats.height * 0.65f else f.manifest.stats.height
+        return listOf(ClsnBox(f.x - halfW, f.y - h, f.x + halfW, f.y))
+    }
+
+    private fun toWorldBoxes(
+        boxes: List<ClsnBox>,
+        x: Float,
+        y: Float,
+        facing: Int,
+        scaleX: Float,
+        scaleY: Float
+    ): List<ClsnBox> {
+        return boxes.map { b ->
+            val wx1 = x + b.x1 * scaleX * facing
+            val wx2 = x + b.x2 * scaleX * facing
+            val wy1 = y + b.y1 * scaleY
+            val wy2 = y + b.y2 * scaleY
+            ClsnBox(minOf(wx1, wx2), minOf(wy1, wy2), maxOf(wx1, wx2), maxOf(wy1, wy2))
+        }
+    }
+
+    private fun boxesIntersect(a: List<ClsnBox>, b: List<ClsnBox>): Boolean {
+        for (ba in a) {
+            for (bb in b) {
+                if (ba.x1 < bb.x2 && ba.x2 > bb.x1 && ba.y1 < bb.y2 && ba.y2 > bb.y1) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun midpoint(a: ClsnBox, b: ClsnBox): Pair<Float, Float> {
+        val ix1 = maxOf(a.x1, b.x1)
+        val ix2 = minOf(a.x2, b.x2)
+        val iy1 = maxOf(a.y1, b.y1)
+        val iy2 = minOf(a.y2, b.y2)
+        return ((ix1 + ix2) * 0.5f) to ((iy1 + iy2) * 0.5f)
+    }
+
+    private fun buildSnapshot(): BattleRenderSnapshot {
+        val banner = when (phase) {
+            RoundPhase.ROUND_INTRO -> if (phaseTicks < 55) "ROUND $roundNumber" else "FIGHT!"
+            RoundPhase.ROUND_OVER -> if (p1.hp <= 0 || p2.hp <= 0) "K.O." else "TIME OVER"
+            RoundPhase.MATCH_OVER -> when (winnerSlot) {
+                1 -> "${p1.manifest.metadata.displayName.uppercase()} WINS"
+                2 -> "${p2.manifest.metadata.displayName.uppercase()} WINS"
+                else -> "DRAW"
+            }
+            RoundPhase.FIGHT -> null
+        }
+
+        return BattleRenderSnapshot(
+            matchMode = matchMode,
+            roundNumber = roundNumber,
+            phase = phase,
+            bannerText = banner,
+            timerSeconds = (timerTicks + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND,
+            p1 = toFighterSnapshot(p1),
+            p2 = toFighterSnapshot(p2),
+            projectiles = projectiles.toList(),
+            sparks = sparks.toList(),
+            winnerSlot = winnerSlot
+        )
+    }
+
+    private fun toFighterSnapshot(f: FighterRuntime): FighterSnapshot {
+        return FighterSnapshot(
+            slot = f.slot,
+            characterId = f.manifest.id,
+            displayName = f.manifest.metadata.displayName,
+            x = f.x,
+            y = f.y,
+            facing = f.facing,
+            hp = f.hp,
+            trailHp = f.trailHp,
+            maxHp = f.maxHp,
+            power = f.power,
+            maxPower = f.maxPower,
+            stateId = f.stateId,
+            animActionId = f.animState.actionId,
+            animFrameIndex = f.animState.frameIndex,
+            xScale = f.manifest.stats.xScale,
+            yScale = f.manifest.stats.yScale,
+            roundsWon = f.roundsWon,
+            comboCounter = f.comboCounter,
+            worldHitboxes = getWorldHitboxes(f),
+            worldHurtboxes = getWorldHurtboxes(f),
+            isGuarding = f.stateId == 21 && f.ctrl,
+            isHitstun = f.moveType == "H"
+        )
+    }
+}

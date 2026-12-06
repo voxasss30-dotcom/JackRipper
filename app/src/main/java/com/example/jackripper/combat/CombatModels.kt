@@ -57,7 +57,11 @@ data class ActiveExplod(
     val scaleX: Float,
     val scaleY: Float,
     val sprPriority: Int,
-    val remainingTicks: Int
+    val remainingTicks: Int,
+    val bindRemaining: Int = 1,
+    val ownerOffsetX: Float = 0f,
+    val ownerOffsetY: Float = 0f,
+    val helperUid: Int? = null
 )
 
 data class ActiveHelper(

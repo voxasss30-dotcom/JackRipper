@@ -176,6 +176,7 @@ object SffParser {
         val paletteType = reader.u8(32)
         val result = LinkedHashMap<SpriteKey, DecodedSprite>()
         val indexedOrder = mutableListOf<DecodedSprite?>()
+        val indexedScale = mutableListOf<Float>()
         val visited = HashSet<Int>()
 
         val actPalette = externalActBytes?.let { parseActPalette(it) }
@@ -206,10 +207,16 @@ object SffParser {
             }
 
             var decoded: DecodedSprite? = null
+            var scale = 1f
             if (actualLen == 0 && prevIndex < indexedOrder.size) {
                 val linked = indexedOrder[prevIndex]
                 if (linked != null && (filterKeys == null || key in filterKeys)) {
-                    decoded = linked.copy(key = key, xAxis = xAxis, yAxis = yAxis)
+                    scale = indexedScale[prevIndex]
+                    decoded = linked.copy(
+                        key = key,
+                        xAxis = (xAxis * scale).toInt(),
+                        yAxis = (yAxis * scale).toInt()
+                    )
                 }
             } else if (actualLen >= 128 && reader.canRead(payloadOffset, actualLen)) {
                 val pcxBytes = reader.slice(payloadOffset, actualLen)
@@ -226,21 +233,23 @@ object SffParser {
                     else -> lastPalette ?: sharedPalette
                 }
                 if (filterKeys == null || key in filterKeys) {
-                    val bmp = decodePcxBitmap(pcxBytes, palToUse, maxDimension)
-                    if (bmp != null) {
+                    val bmpRes = decodePcxBitmap(pcxBytes, palToUse, maxDimension, group)
+                    if (bmpRes != null) {
+                        scale = bmpRes.second
                         decoded = DecodedSprite(
                             key = key,
-                            xAxis = xAxis,
-                            yAxis = yAxis,
-                            width = bmp.width,
-                            height = bmp.height,
-                            bitmap = bmp
+                            xAxis = (xAxis * scale).toInt(),
+                            yAxis = (yAxis * scale).toInt(),
+                            width = bmpRes.first.width,
+                            height = bmpRes.first.height,
+                            bitmap = bmpRes.first
                         )
                     }
                 }
             }
 
             indexedOrder.add(decoded)
+            indexedScale.add(scale)
             if (decoded != null && !result.containsKey(key)) {
                 result[key] = decoded
             }
@@ -286,8 +295,9 @@ object SffParser {
     private fun decodePcxBitmap(
         pcx: ByteArray,
         palette: IntArray?,
-        maxDimension: Int
-    ): Bitmap? {
+        maxDimension: Int,
+        group: Int
+    ): Pair<Bitmap, Float>? {
         if (pcx.size < 128) return null
         val manufacturer = pcx[0].toInt() and 0xFF
         if (manufacturer != 0x0A) return null
@@ -367,8 +377,11 @@ object SffParser {
             return null
         }
 
-        val bmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
-        return scaleDownIfNeeded(bmp, maxDimension)
+        val rawBmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val keyedBmp = removeFlatBorderBackground(rawBmp, group)
+        val scaledBmp = scaleDownIfNeeded(keyedBmp, maxDimension)
+        val scale = if (width > 0) scaledBmp.width.toFloat() / width.toFloat() else 1f
+        return scaledBmp to scale
     }
 
     // ---------------- SFF v2 ----------------
@@ -520,6 +533,7 @@ object SffParser {
         }
 
         val decodedByIndex = arrayOfNulls<DecodedSprite>(metas.size)
+        val scaleByIndex = FloatArray(metas.size) { 1f }
         val result = LinkedHashMap<SpriteKey, DecodedSprite>()
 
         fun resolveSprite(index: Int, depth: Int = 0): DecodedSprite? {
@@ -534,7 +548,13 @@ object SffParser {
 
             if (m.dataLength == 0 && m.linkIndex != index) {
                 val target = resolveSprite(m.linkIndex, depth + 1) ?: return null
-                val linked = target.copy(key = m.key, xAxis = m.xAxis, yAxis = m.yAxis)
+                val linkScale = scaleByIndex[m.linkIndex]
+                scaleByIndex[index] = linkScale
+                val linked = target.copy(
+                    key = m.key,
+                    xAxis = (m.xAxis * linkScale).toInt(),
+                    yAxis = (m.yAxis * linkScale).toInt()
+                )
                 decodedByIndex[index] = linked
                 return linked
             }
@@ -554,39 +574,49 @@ object SffParser {
                     val pngLen = m.dataLength - (pngStart - absDataOff)
                     if (pngLen > 8 && reader.canRead(pngStart, pngLen)) {
                         val rawPng = reader.slice(pngStart, pngLen)
-                        decodeSffPng(rawPng, m.format, pal, maxDimension)
+                        decodeSffPng(rawPng, m.format, pal, maxDimension, m.key.group)
                     } else null
                 }
                 0 -> {
                     val payload = reader.slice(absDataOff, m.dataLength)
-                    decodeRawV2(payload, m.width, m.height, m.colorDepth, pal, maxDimension)
+                    decodeRawV2(payload, m.width, m.height, m.colorDepth, pal, maxDimension, m.key.group)
                 }
                 2 -> {
                     if (m.dataLength <= 4) null else {
                         val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
                         val indices = decompressRle8(payload, m.width * m.height)
-                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension, m.key.group)
                     }
                 }
                 3 -> {
                     if (m.dataLength <= 4) null else {
                         val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
                         val indices = decompressRle5(payload, m.width * m.height)
-                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension, m.key.group)
                     }
                 }
                 4 -> {
                     if (m.dataLength <= 4) null else {
                         val payload = reader.slice(absDataOff + 4, m.dataLength - 4)
                         val indices = decompressLz5(payload, m.width * m.height)
-                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension)
+                        indicesToBitmap(indices, m.width, m.height, pal, maxDimension, m.key.group)
                     }
                 }
                 else -> null
             }
 
             if (bmp != null) {
-                val spr = DecodedSprite(m.key, m.xAxis, m.yAxis, bmp.width, bmp.height, bmp)
+                val scaleX = if (m.width > 0) bmp.width.toFloat() / m.width.toFloat() else 1f
+                val scaleY = if (m.height > 0) bmp.height.toFloat() / m.height.toFloat() else 1f
+                scaleByIndex[index] = minOf(scaleX, scaleY)
+                val spr = DecodedSprite(
+                    key = m.key,
+                    xAxis = (m.xAxis * scaleX).toInt(),
+                    yAxis = (m.yAxis * scaleY).toInt(),
+                    width = bmp.width,
+                    height = bmp.height,
+                    bitmap = bmp
+                )
                 decodedByIndex[index] = spr
                 return spr
             }
@@ -613,13 +643,15 @@ object SffParser {
         rawPng: ByteArray,
         format: Int,
         pal: IntArray?,
-        maxDimension: Int
+        maxDimension: Int,
+        group: Int
     ): Bitmap? {
         if (format == 10 && pal != null && isPngSignature(rawPng)) {
             val colorType = getPngColorType(rawPng)
             if (colorType == 3) {
                 val patched = patchPngPlteAndTrns(rawPng, pal)
                 return BitmapFactory.decodeByteArray(patched, 0, patched.size)
+                    ?.let { removeFlatBorderBackground(it, group) }
                     ?.let { scaleDownIfNeeded(it, maxDimension) }
             } else if (colorType == 0) {
                 val grayBmp = BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size) ?: return null
@@ -633,10 +665,12 @@ object SffParser {
                     px[i] = pal[idx]
                 }
                 val colored = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
-                return scaleDownIfNeeded(colored, maxDimension)
+                val keyed = removeFlatBorderBackground(colored, group)
+                return scaleDownIfNeeded(keyed, maxDimension)
             }
         }
         return BitmapFactory.decodeByteArray(rawPng, 0, rawPng.size)
+            ?.let { removeFlatBorderBackground(it, group) }
             ?.let { scaleDownIfNeeded(it, maxDimension) }
     }
 
@@ -657,6 +691,21 @@ object SffParser {
         val out = ByteArrayOutputStream(png.size + 1024)
         out.write(png, 0, 8) // PNG signature
 
+        val buf = ByteBuffer.wrap(png).order(ByteOrder.BIG_ENDIAN)
+        var origTrns: ByteArray? = null
+        var scanPos = 8
+        while (scanPos + 12 <= png.size) {
+            val len = buf.getInt(scanPos)
+            if (len < 0 || scanPos + 12 + len > png.size) break
+            val t = String(png, scanPos + 4, 4, Charsets.US_ASCII)
+            if (t == "tRNS") {
+                origTrns = png.copyOfRange(scanPos + 8, scanPos + 8 + len)
+                break
+            }
+            if (t == "IDAT" || t == "IEND") break
+            scanPos += 12 + len
+        }
+
         val plteBytes = ByteArray(256 * 3)
         val trnsBytes = ByteArray(256)
         for (i in 0 until 256) {
@@ -664,10 +713,14 @@ object SffParser {
             plteBytes[i * 3] = Color.red(c).toByte()
             plteBytes[i * 3 + 1] = Color.green(c).toByte()
             plteBytes[i * 3 + 2] = Color.blue(c).toByte()
-            trnsBytes[i] = if (i == 0) 0 else Color.alpha(c).toByte()
+            val origAlpha = if (origTrns != null && i < origTrns.size) (origTrns[i].toInt() and 0xFF) else 255
+            trnsBytes[i] = when {
+                i == 0 -> 0
+                origAlpha < 255 -> origAlpha.toByte()
+                else -> Color.alpha(c).toByte()
+            }
         }
 
-        val buf = ByteBuffer.wrap(png).order(ByteOrder.BIG_ENDIAN)
         var pos = 8
         var wrotePlte = false
 
@@ -722,10 +775,11 @@ object SffParser {
         h: Int,
         depth: Int,
         pal: IntArray?,
-        maxDimension: Int
+        maxDimension: Int,
+        group: Int
     ): Bitmap? {
         return when (depth) {
-            8 -> indicesToBitmap(payload, w, h, pal, maxDimension)
+            8 -> indicesToBitmap(payload, w, h, pal, maxDimension, group)
             24 -> {
                 if (payload.size < w * h * 3) return null
                 val pixels = IntArray(w * h)
@@ -736,7 +790,8 @@ object SffParser {
                     val b = payload[o + 2].toInt() and 0xFF
                     pixels[i] = Color.rgb(r, g, b)
                 }
-                scaleDownIfNeeded(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), maxDimension)
+                val bmp = removeFlatBorderBackground(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), group)
+                scaleDownIfNeeded(bmp, maxDimension)
             }
             32 -> {
                 if (payload.size < w * h * 4) return null
@@ -749,7 +804,8 @@ object SffParser {
                     val a = payload[o + 3].toInt() and 0xFF
                     pixels[i] = Color.argb(a, r, g, b)
                 }
-                scaleDownIfNeeded(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), maxDimension)
+                val bmp = removeFlatBorderBackground(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), group)
+                scaleDownIfNeeded(bmp, maxDimension)
             }
             else -> null
         }
@@ -760,7 +816,8 @@ object SffParser {
         w: Int,
         h: Int,
         pal: IntArray?,
-        maxDimension: Int
+        maxDimension: Int,
+        group: Int
     ): Bitmap? {
         if (w <= 0 || h <= 0 || indices.size < w * h) return null
         val activePal = pal ?: IntArray(256) { i ->
@@ -770,7 +827,7 @@ object SffParser {
         for (i in pixels.indices) {
             pixels[i] = activePal[indices[i].toInt() and 0xFF]
         }
-        val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        val bmp = removeFlatBorderBackground(Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888), group)
         return scaleDownIfNeeded(bmp, maxDimension)
     }
 
@@ -890,6 +947,95 @@ object SffParser {
                 }
             }
         }
+        return out
+    }
+
+    /**
+     * Removes un-keyed solid white/black/magenta rectangular matte backgrounds from non-portrait sprites
+     * using border-connected flood-fill so interior character colors (e.g. white cloaks) stay untouched.
+     */
+    private fun removeFlatBorderBackground(bmp: Bitmap, group: Int): Bitmap {
+        if (group == 9000) return bmp
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 8 || h < 8) return bmp
+
+        // Fast corner check before copying full pixel buffer
+        val c0 = bmp.getPixel(0, 0)
+        val c1 = bmp.getPixel(w - 1, 0)
+        val c2 = bmp.getPixel(0, h - 1)
+        val c3 = bmp.getPixel(w - 1, h - 1)
+        if ((c0 ushr 24) != 255 || (c1 ushr 24) != 255 || (c2 ushr 24) != 255 || (c3 ushr 24) != 255) {
+            return bmp
+        }
+
+        val kr = (c0 ushr 16) and 0xFF
+        val kg = (c0 ushr 8) and 0xFF
+        val kb = c0 and 0xFF
+
+        fun matchesKey(px: Int): Boolean {
+            if ((px ushr 24) < 250) return false
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            return kotlin.math.abs(r - kr) <= 6 &&
+                kotlin.math.abs(g - kg) <= 6 &&
+                kotlin.math.abs(b - kb) <= 6
+        }
+
+        if (!matchesKey(c1) || !matchesKey(c2) || !matchesKey(c3)) return bmp
+
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        var borderTotal = 0
+        var borderMatches = 0
+        for (x in 0 until w) {
+            borderTotal += 2
+            if (matchesKey(pixels[x])) borderMatches++
+            if (matchesKey(pixels[(h - 1) * w + x])) borderMatches++
+        }
+        for (y in 1 until h - 1) {
+            borderTotal += 2
+            if (matchesKey(pixels[y * w])) borderMatches++
+            if (matchesKey(pixels[y * w + (w - 1)])) borderMatches++
+        }
+        if (borderMatches * 4 < borderTotal * 3) return bmp
+
+        val visited = BooleanArray(w * h)
+        val queue = IntArray(w * h)
+        var head = 0
+        var tail = 0
+
+        fun enqueue(idx: Int) {
+            if (!visited[idx] && matchesKey(pixels[idx])) {
+                visited[idx] = true
+                pixels[idx] = Color.TRANSPARENT
+                queue[tail++] = idx
+            }
+        }
+
+        for (x in 0 until w) {
+            enqueue(x)
+            enqueue((h - 1) * w + x)
+        }
+        for (y in 1 until h - 1) {
+            enqueue(y * w)
+            enqueue(y * w + (w - 1))
+        }
+
+        while (head < tail) {
+            val cur = queue[head++]
+            val cx = cur % w
+            val cy = cur / w
+            if (cx > 0) enqueue(cur - 1)
+            if (cx + 1 < w) enqueue(cur + 1)
+            if (cy > 0) enqueue(cur - w)
+            if (cy + 1 < h) enqueue(cur + w)
+        }
+
+        val out = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        bmp.recycle()
         return out
     }
 

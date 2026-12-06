@@ -63,8 +63,8 @@ import com.example.ui.theme.PanelBorder
 import com.example.ui.theme.PanelDark
 import com.example.ui.theme.PanelElevated
 import com.example.ui.theme.TextPrimary
+import androidx.compose.runtime.withFrameNanos
 import com.example.ui.theme.TextSecondary
-import kotlinx.coroutines.delay
 
 @Composable
 fun BattleScreen(
@@ -95,43 +95,50 @@ fun BattleScreen(
         isPaused = !isPaused
     }
 
-    // Decoupled fixed-timestep simulation loop
+    // VSYNC-locked fixed-timestep simulation loop
     LaunchedEffect(engine, isPaused, settings.targetFps) {
         val simStepNs = 1_000_000_000L / 60L
-        val renderIntervalMs = (1000L / settings.targetFps.fps.coerceAtLeast(30)).coerceAtLeast(8L)
+        val minPublishIntervalNs = (1_000_000_000L / settings.targetFps.fps.coerceAtLeast(30).toLong()) - 1_500_000L
         var accumulatorNs = 0L
-        var lastNs = System.nanoTime()
+        var lastFrameNs = 0L
+        var lastPublishNs = 0L
         var matchOverTicks = 0
         var latestSnap: BattleRenderSnapshot? = null
 
         while (true) {
-            if (!isPaused) {
-                val now = System.nanoTime()
-                val elapsed = (now - lastNs).coerceIn(0L, 66_000_000L)
-                lastNs = now
-                accumulatorNs += elapsed
+            withFrameNanos { frameTimeNs ->
+                if (!isPaused) {
+                    if (lastFrameNs == 0L) {
+                        lastFrameNs = frameTimeNs - simStepNs
+                    }
+                    val elapsed = (frameTimeNs - lastFrameNs).coerceIn(0L, 50_000_000L)
+                    lastFrameNs = frameTimeNs
+                    accumulatorNs += elapsed
 
-                while (accumulatorNs >= simStepNs) {
-                    val tickInput = gamepadController.consumeTickInput()
-                    latestSnap = engine.stepTick(tickInput)
-                    accumulatorNs -= simStepNs
+                    while (accumulatorNs >= simStepNs) {
+                        val tickInput = gamepadController.consumeTickInput()
+                        val stepResult = engine.stepTick(tickInput)
+                        latestSnap = stepResult
+                        accumulatorNs -= simStepNs
 
-                    if (latestSnap.phase == RoundPhase.MATCH_OVER) {
-                        matchOverTicks++
-                        if (matchOverTicks >= 90) {
-                            onMatchFinished(engine.buildMatchResult())
-                            return@LaunchedEffect
+                        if (stepResult.phase == RoundPhase.MATCH_OVER) {
+                            matchOverTicks++
                         }
                     }
-                }
 
-                if (latestSnap != null) {
-                    snapshot = latestSnap
+                    val snapToPublish = latestSnap
+                    if (snapToPublish != null && (lastPublishNs == 0L || frameTimeNs - lastPublishNs >= minPublishIntervalNs)) {
+                        snapshot = snapToPublish
+                        lastPublishNs = frameTimeNs
+                    }
+                } else {
+                    lastFrameNs = frameTimeNs
                 }
-            } else {
-                lastNs = System.nanoTime()
             }
-            delay(renderIntervalMs)
+            if (matchOverTicks >= 90) {
+                onMatchFinished(engine.buildMatchResult())
+                return@LaunchedEffect
+            }
         }
     }
 

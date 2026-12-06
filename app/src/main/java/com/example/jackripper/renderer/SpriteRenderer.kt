@@ -46,10 +46,10 @@ object SpriteRenderer {
         val h = scope.size.height
         val floorScreenY = h * 0.78f
 
-        val cameraX = ((snapshot.p1.x + snapshot.p2.x) * 0.5f).coerceIn(-160f, 160f)
+        val cameraX = ((snapshot.p1.x + snapshot.p2.x) * 0.5f).coerceIn(-110f, 110f)
         val spread = abs(snapshot.p1.x - snapshot.p2.x)
-        val spanNeeded = maxOf(620f, spread + 220f)
-        val worldToScreenScale = (w / spanNeeded).coerceIn(0.65f, 3.0f)
+        val spanNeeded = maxOf(420f, spread + 170f)
+        val worldToScreenScale = (w / spanNeeded).coerceIn(0.85f, 3.4f)
 
         // 1. Dynamic training stage
         StageRenderer.drawTrainingStage(scope, floorScreenY, worldToScreenScale, cameraX)

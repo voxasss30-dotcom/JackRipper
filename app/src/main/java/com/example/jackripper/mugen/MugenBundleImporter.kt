@@ -259,7 +259,8 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
         return null
     }
 
-    private fun resolveMoveset(
+    companion object {
+        internal fun resolveMoveset(
         states: Map<Int, StateDefinition>,
         actionIds: Set<Int>,
         triggers: List<CommandTrigger>
@@ -286,39 +287,62 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
                 ?: filtered.firstOrNull()
         }
 
+        fun matchesKeyword(commandName: String, keyword: String): Boolean {
+            val n = commandName.lowercase().trim()
+            if (keyword.length == 1) {
+                return n == keyword ||
+                    n == "hold_$keyword" ||
+                    n == "hold$keyword" ||
+                    n == "combo_$keyword" ||
+                    n == "combo$keyword"
+            }
+            return n == keyword || n.contains(keyword)
+        }
+
         fun findTriggerState(
             keywords: List<String>,
             excludeAir: Boolean = true,
-            exclude: Set<Int> = emptySet()
+            exclude: Set<Int> = emptySet(),
+            preferredRange: IntRange? = null
         ): Int? {
             val matches = triggers.filter { trig ->
-                val n = trig.commandName.lowercase()
                 (!excludeAir || trig.requiredStateType != "A") &&
                     trig.targetState in stateIds &&
                     trig.targetState !in exclude &&
-                    keywords.any { n == it || n.contains(it) }
+                    keywords.any { kw -> matchesKeyword(trig.commandName, kw) }
             }.map { it.targetState }.distinct()
+            if (preferredRange != null) {
+                pickBestState(matches.filter { it in preferredRange }, exclude)?.let { return it }
+            }
             return pickBestState(matches, exclude)
         }
 
         val used = mutableSetOf<Int>()
 
-        val attackA = findTriggerState(listOf("a", "x", "lp", "light", "punch", "golpe", "combo1"))
+        val attackA = findTriggerState(
+            keywords = listOf("a", "x", "lp", "light", "punch", "golpe", "combo1", "combo_a", "atk1"),
+            preferredRange = 200..299
+        )
             ?: pickBestState(listOf(200, 210, 230, 240) + stateIds.filter { it in 200..299 }.sorted())
             ?: stateIds.firstOrNull { it in 200..399 && hasRenderableAnim(it) }
         attackA?.let { used.add(it) }
 
-        val attackB = findTriggerState(listOf("b", "y", "hp", "heavy", "kick", "fuerte", "patada", "combo2"), exclude = used)
+        val attackB = findTriggerState(
+            keywords = listOf("b", "y", "hp", "heavy", "kick", "fuerte", "patada", "combo2", "combo_b", "atk2"),
+            exclude = used,
+            preferredRange = 200..299
+        )
             ?: pickBestState(listOf(210, 220, 240, 250) + stateIds.filter { it in 200..299 }.sorted(), exclude = used)
             ?: attackA
         attackB?.let { used.add(it) }
 
         val attackC = findTriggerState(
-            listOf("c", "z", "qcf", "special", "especial", "236", "hadou", "rasengan", "kunai", "proj"),
-            exclude = used
+            keywords = listOf("c", "z", "qcf", "special", "especial", "236", "hadou", "rasengan", "kunai", "proj"),
+            exclude = used,
+            preferredRange = 1000..1999
         )
             ?: pickBestState(
-                stateIds.filter { it in 1000..1999 && states[it]?.controllers?.any { c -> c.type == StateControllerType.PROJECTILE } == true }.sorted() +
+                stateIds.filter { it in 1000..1999 && states[it]?.controllers?.any { c -> c.type == StateControllerType.PROJECTILE || c.type == StateControllerType.HELPER } == true }.sorted() +
                     stateIds.filter { it in 1000..1999 }.sorted() +
                     triggers.filter { it.targetState in 1000..1999 && it.requiredStateType != "A" }.map { it.targetState } +
                     listOf(220, 250, 260),
@@ -328,8 +352,9 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
         attackC?.let { used.add(it) }
 
         val attackD = findTriggerState(
-            listOf("d", "dp", "qcb", "skill", "214", "623", "hiraishin", "tele", "dash"),
-            exclude = used
+            keywords = listOf("d", "dp", "qcb", "skill", "214", "623", "hiraishin", "tele", "bunshin", "dash"),
+            exclude = used,
+            preferredRange = 1000..2999
         )
             ?: pickBestState(
                 stateIds.filter { it in 1000..2999 }.sorted() +
@@ -366,6 +391,7 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
             crouchAttack = crouchAtk,
             airAttack = airAtk
         )
+        }
     }
 
     private fun buildInvalidManifest(

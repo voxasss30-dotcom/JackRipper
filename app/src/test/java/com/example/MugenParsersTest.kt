@@ -9,6 +9,7 @@ import com.example.jackripper.input.MultiTouchGamepadController
 import com.example.jackripper.manifest.CharacterImportReport
 import com.example.jackripper.manifest.CharacterManifest
 import com.example.jackripper.manifest.CharacterStats
+import com.example.jackripper.manifest.CommandTrigger
 import com.example.jackripper.manifest.CompatibilityStatus
 import com.example.jackripper.manifest.DefMetadata
 import com.example.jackripper.manifest.MappedMoveset
@@ -21,6 +22,7 @@ import com.example.jackripper.mugen.AirParser
 import com.example.jackripper.mugen.CmdParser
 import com.example.jackripper.mugen.CnsParser
 import com.example.jackripper.mugen.DefParser
+import com.example.jackripper.mugen.MugenBundleImporter
 import com.example.jackripper.mugen.SffParser
 import com.example.jackripper.mugen.SndParser
 import org.junit.Assert.assertEquals
@@ -439,6 +441,118 @@ class MugenParsersTest {
 
         val snap3 = engine.stepTick(InputState()) // Helper hitbox hits P2
         assertTrue(snap3.p2.hp < snap3.p2.maxHp)
+    }
+
+    @Test
+    fun `moveset mapping does not let Rasengan steal basic attack A`() {
+        val cns = """
+            [Statedef 200]
+            type = S
+            movetype = A
+            anim = 200
+
+            [Statedef 210]
+            type = S
+            movetype = A
+            anim = 210
+
+            [Statedef 1000]
+            type = S
+            movetype = A
+            anim = 1000
+
+            [Statedef 1200]
+            type = S
+            movetype = A
+            anim = 1200
+        """.trimIndent()
+        val air = """
+            [Begin Action 200]
+            0, 0, 0, 0, 5
+            [Begin Action 210]
+            0, 0, 0, 0, 5
+            [Begin Action 1000]
+            0, 0, 0, 0, 5
+            [Begin Action 1200]
+            0, 0, 0, 0, 5
+        """.trimIndent()
+        val states = CnsParser.parse(listOf("moves.cns" to cns)).states
+        val actions = AirParser.parse(air, "anim.air").actions.keys
+        val triggers = listOf(
+            CommandTrigger("Rasengan", 1000, "S", true, 0),
+            CommandTrigger("Hiraishin", 1200, "S", true, 0),
+            CommandTrigger("a", 200, "S", true, 0),
+            CommandTrigger("b", 210, "S", true, 0)
+        )
+
+        val moves = MugenBundleImporter.resolveMoveset(states, actions, triggers)
+        assertEquals(200, moves.attackA)
+        assertEquals(210, moves.attackB)
+        assertEquals(1000, moves.attackC)
+        assertEquals(1200, moves.attackD)
+    }
+
+    @Test
+    fun `grounded type A attack does not abort to idle and bound explod tracks owner`() {
+        val cns = """
+            [Statedef 250]
+            type = A
+            movetype = A
+            physics = N
+            velset = 4, 0
+            anim = 250
+            ctrl = 0
+
+            [State 250, BoundAura]
+            type = Explod
+            trigger1 = NumExplod(77) = 0
+            anim = 255
+            id = 77
+            pos = 12, -30
+            bindtime = -1
+            removetime = 10
+        """.trimIndent()
+        val air = """
+            [Begin Action 0]
+            0, 0, 0, 0, 5
+            [Begin Action 250]
+            0, 0, 0, 0, 10
+            [Begin Action 255]
+            0, 0, 0, 0, 10
+        """.trimIndent()
+        val states = CnsParser.parse(listOf("moves.cns" to cns)).states
+        val actions = AirParser.parse(air, "anim.air").actions
+        val manifest = CharacterManifest(
+            id = "test_bound",
+            folderName = "Test",
+            folderDocId = "doc",
+            defFileName = "test.def",
+            metadata = DefMetadata("Test", "Test", "Author", "", "1.0", null, null, emptyList(), null, null, null, null, emptyList()),
+            stats = CharacterStats(),
+            animations = actions,
+            states = states,
+            commands = emptyList(),
+            commandTriggers = emptyList(),
+            moveset = MappedMoveset(250, 250, 250, 250, 250, 250, 250),
+            sffSummary = SffIndexSummary("2.0", 1, 1, null, null, null, emptyList()),
+            sndSummary = SndSummary(0, null, emptyList()),
+            importReport = CharacterImportReport(CompatibilityStatus.VALID, emptyList(), emptyList())
+        )
+        val noOpAudio = object : CombatAudioSink {
+            override fun playCharacterSound(ownerId: String, key: SpriteKey) = Unit
+            override fun playSynthHit(heavy: Boolean) = Unit
+            override fun playSynthGuard() = Unit
+            override fun playKoSignal() = Unit
+        }
+        val engine = CombatEngine(manifest, manifest, MatchMode.TRAINING, noOpAudio)
+        val s1 = engine.stepTick(InputState(justA = true))
+        assertEquals(250, s1.p1.stateId)
+        assertEquals(1, s1.explods.size)
+        val s2 = engine.stepTick(InputState())
+        assertEquals(250, s2.p1.stateId)
+        assertTrue(s2.p1.x > s1.p1.x)
+        assertEquals(1, s2.explods.size)
+        assertEquals(s2.p1.x + 12f, s2.explods.first().x, 0.01f)
     }
 
     private fun buildMinimal8BitPcx(width: Int, height: Int, pixelColorIndex: Int): ByteArray {

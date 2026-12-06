@@ -88,8 +88,12 @@ object AnimationSystem {
         animations[requestedId]?.let { return it }
         // Standard MUGEN fallbacks
         return when (requestedId) {
-            21 -> animations[20] ?: animations[0]
-            11, 12 -> animations[10] ?: animations[0]
+            20 -> animations[100] ?: animations[0]
+            21 -> animations[20] ?: animations[100] ?: animations[0]
+            100 -> animations[20] ?: animations[0]
+            105 -> animations[21] ?: animations[20] ?: animations[0]
+            11 -> animations[10] ?: animations[12] ?: animations[0]
+            10, 12 -> animations[11] ?: animations[0]
             41, 42, 43, 50, 51, 52 -> animations[40] ?: animations[50] ?: animations[0]
             120, 130, 131, 140, 150, 151 -> animations[120] ?: animations[10] ?: animations[0]
             5000, 5001, 5002, 5010, 5020, 5030, 5050, 5110, 5150 ->

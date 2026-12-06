@@ -149,8 +149,14 @@ class JackRipperViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     registry.loadBattleAssets(p2, maxDim)
                 }
-                audioManager.loadCharacterSounds("p1", p1Assets.sounds)
-                audioManager.loadCharacterSounds("p2", p2Assets.sounds)
+                val p1Prio = audioManager.collectPrioritySoundKeys(p1)
+                if (p1.id == p2.id) {
+                    audioManager.loadCharacterSounds("p1", p1Assets.sounds, p1Prio, mirrorOwnerId = "p2")
+                } else {
+                    audioManager.loadCharacterSounds("p1", p1Assets.sounds, p1Prio)
+                    val p2Prio = audioManager.collectPrioritySoundKeys(p2)
+                    audioManager.loadCharacterSounds("p2", p2Assets.sounds, p2Prio)
+                }
                 _battleSession.value = BattleSessionState(
                     isLoading = false,
                     p1Assets = p1Assets,

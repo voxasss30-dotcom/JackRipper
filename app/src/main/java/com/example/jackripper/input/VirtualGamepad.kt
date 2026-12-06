@@ -150,7 +150,7 @@ fun VirtualGamepadOverlay(
             .testTag("virtual_gamepad_overlay")
             .semantics { contentDescription = "Multi-touch virtual fighting gamepad" }
             .pointerInput(Unit) {
-                val dpadPointers = mutableListOf<PointerId>()
+                val dpadOrigins = mutableMapOf<PointerId, Offset>()
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
@@ -168,36 +168,47 @@ fun VirtualGamepadOverlay(
                         var ult = false
 
                         val pressed = event.changes.filter { it.pressed }
-                        dpadPointers.retainAll { pid -> pressed.any { it.id == pid } }
+                        val pressedIds = pressed.mapTo(HashSet()) { it.id }
+                        dpadOrigins.keys.retainAll(pressedIds)
 
                         for (change in pressed) {
                             val pos = change.position
-                            val isDpad = change.id in dpadPointers ||
-                                (pos.x < size.width * 0.45f && pos.y > size.height * 0.22f)
+                            val isDpad = change.id in dpadOrigins ||
+                                (pos.x < size.width * 0.45f && pos.y > size.height * 0.20f)
 
                             if (isDpad && padCenter != Offset.Zero) {
-                                if (change.id !in dpadPointers) dpadPointers.add(change.id)
-                                val dx = pos.x - padCenter.x
-                                val dy = pos.y - padCenter.y
+                                val origin = dpadOrigins.getOrPut(change.id) {
+                                    val distFromCenter = hypot(pos.x - padCenter.x, pos.y - padCenter.y)
+                                    if (distFromCenter <= padRadius * 1.15f) padCenter else pos
+                                }
+                                val dx = pos.x - origin.x
+                                val dy = pos.y - origin.y
                                 val mag = hypot(dx, dy).coerceAtLeast(1f)
                                 val clamped = mag.coerceAtMost(padRadius * 0.72f)
                                 knob = Offset((dx / mag) * clamped, (dy / mag) * clamped)
 
-                                val deadZone = padRadius * 0.2f
-                                if (abs(dx) > deadZone) dirX = if (dx > 0f) 1 else -1
-                                if (abs(dy) > deadZone) dirY = if (dy > 0f) 1 else -1
+                                val horizDeadZone = padRadius * 0.16f
+                                val vertDeadZone = padRadius * 0.44f
+                                if (abs(dx) > horizDeadZone) dirX = if (dx > 0f) 1 else -1
+                                if (abs(dy) > vertDeadZone && abs(dy) > abs(dx) * 0.48f) {
+                                    dirY = if (dy > 0f) 1 else -1
+                                }
                             } else {
+                                var bestBtn: ButtonCircle? = null
+                                var bestDist = Float.MAX_VALUE
                                 for (btn in buttons) {
                                     val dist = hypot(pos.x - btn.center.x, pos.y - btn.center.y)
-                                    if (dist <= btn.radius * 1.4f) {
-                                        when (btn.id) {
-                                            "A" -> a = true
-                                            "B" -> b = true
-                                            "C" -> c = true
-                                            "D" -> d = true
-                                            "ULT" -> ult = true
-                                        }
+                                    if (dist <= btn.radius * 1.55f && dist < bestDist) {
+                                        bestDist = dist
+                                        bestBtn = btn
                                     }
+                                }
+                                when (bestBtn?.id) {
+                                    "A" -> a = true
+                                    "B" -> b = true
+                                    "C" -> c = true
+                                    "D" -> d = true
+                                    "ULT" -> ult = true
                                 }
                             }
                         }

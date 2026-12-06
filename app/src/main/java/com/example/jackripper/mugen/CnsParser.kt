@@ -65,12 +65,32 @@ object CnsParser {
                 curControllerProps = null
             }
 
+            fun resolveFloat(raw: String?): Float? {
+                val s = raw?.trim() ?: return null
+                s.toFloatOrNull()?.let { return it }
+                val neg = s.startsWith("-")
+                val clean = (if (neg) s.substring(1) else s).trim().lowercase().replace(" ", "")
+                val v = when (clean) {
+                    "const(velocity.walk.fwd.x)" -> walkFwd
+                    "const(velocity.walk.back.x)" -> walkBack
+                    "const(velocity.run.fwd.x)" -> runFwdX
+                    "const(velocity.run.back.x)" -> runBackX
+                    "const(velocity.jump.neu.y)" -> jumpNeuY
+                    "const(velocity.jump.fwd.x)" -> jumpFwdX
+                    "const(velocity.jump.back.x)" -> jumpBackX
+                    else -> null
+                } ?: return null
+                return if (neg) -v else v
+            }
+
             fun flushStateDef() {
                 flushController()
                 val id = currentStateDefId ?: return
                 if (id >= 0) {
-                    val velParts = curDefProps["velset"]?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }
-                    val builtControllers = curControllers.map { mapController(it, warnings, unsupportedControllers) }
+                    val velParts = curDefProps["velset"]?.split(',')?.map { resolveFloat(it) }
+                    val builtControllers = curControllers.map {
+                        mapController(it, warnings, unsupportedControllers, ::resolveFloat)
+                    }
                     states[id] = StateDefinition(
                         id = id,
                         type = curDefProps["type"]?.uppercase()?.firstOrNull()?.toString() ?: "S",
@@ -225,7 +245,8 @@ object CnsParser {
     private fun mapController(
         props: Map<String, String>,
         warnings: MutableSet<String>,
-        unsupported: MutableSet<String>
+        unsupported: MutableSet<String>,
+        resolveFloat: (String?) -> Float? = { it?.trim()?.toFloatOrNull() }
     ): StateController {
         val label = props["__label"].orEmpty()
         val rawType = props["type"].orEmpty()
@@ -285,8 +306,8 @@ object CnsParser {
             StateControllerType.REMOVE_EXPLOD -> props["id"]?.toIntOrNull()
             else -> props["value"]?.toIntOrNull() ?: props["anim"]?.toIntOrNull()
         }
-        val floatX = props["x"]?.toFloatOrNull()
-        val floatY = props["y"]?.toFloatOrNull()
+        val floatX = resolveFloat(props["x"])
+        val floatY = resolveFloat(props["y"])
         val sndKey = parsePairKey(props["value"])
 
         val hitDef = if (type == StateControllerType.HIT_DEF) parseHitDef(props) else null
@@ -442,7 +463,9 @@ object CnsParser {
             val timeGt = Regex("""^time>(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val timeLt = Regex("""^time<(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val animTimeEq = Regex("""^animtime=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val animElemTimeZero = Regex("""^animelemtime\((\d+)\)=0$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val animElemEq = Regex("""^animelem=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+                ?: animElemTimeZero
             val animElemGe = Regex("""^animelem>=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val cmdEq = Regex("""^command="([^"]+)"$""", RegexOption.IGNORE_CASE)
                 .matchEntire(trimmed.replace(" ", ""))?.groupValues?.get(1)
@@ -476,6 +499,62 @@ object CnsParser {
             val distOp = distMatch?.groupValues?.get(1)
             val distVal = distMatch?.groupValues?.get(2)?.toFloatOrNull()
 
+            // NumExplod / !NumExplod / NumExplod(id) op val
+            val bangNumExplod = Regex("""^!numexplod(?:\((\d+)\))?$""").matchEntire(lower)
+            val exprNumExplod = Regex("""^numexplod(?:\((\d+)\))?(!=|>=|<=|=|>|<)(\d+)$""").matchEntire(lower)
+            val numExplodId: Int?
+            val numExplodOp: String?
+            val numExplodVal: Int?
+            when {
+                bangNumExplod != null -> {
+                    numExplodId = bangNumExplod.groupValues[1].toIntOrNull() ?: -1
+                    numExplodOp = "="
+                    numExplodVal = 0
+                }
+                exprNumExplod != null -> {
+                    numExplodId = exprNumExplod.groupValues[1].toIntOrNull() ?: -1
+                    numExplodOp = exprNumExplod.groupValues[2]
+                    numExplodVal = exprNumExplod.groupValues[3].toIntOrNull()
+                }
+                else -> {
+                    numExplodId = null
+                    numExplodOp = null
+                    numExplodVal = null
+                }
+            }
+
+            // NumHelper / !NumHelper / NumHelper(id) op val
+            val bangNumHelper = Regex("""^!numhelper(?:\((\d+)\))?$""").matchEntire(lower)
+            val exprNumHelper = Regex("""^numhelper(?:\((\d+)\))?(!=|>=|<=|=|>|<)(\d+)$""").matchEntire(lower)
+            val numHelperId: Int?
+            val numHelperOp: String?
+            val numHelperVal: Int?
+            when {
+                bangNumHelper != null -> {
+                    numHelperId = bangNumHelper.groupValues[1].toIntOrNull() ?: -1
+                    numHelperOp = "="
+                    numHelperVal = 0
+                }
+                exprNumHelper != null -> {
+                    numHelperId = exprNumHelper.groupValues[1].toIntOrNull() ?: -1
+                    numHelperOp = exprNumHelper.groupValues[2]
+                    numHelperVal = exprNumHelper.groupValues[3].toIntOrNull()
+                }
+                else -> {
+                    numHelperId = null
+                    numHelperOp = null
+                    numHelperVal = null
+                }
+            }
+
+            val timeModMatch = Regex("""^\(?time%(\d+)\)?=(\d+)$""").matchEntire(lower)
+            val timeModDiv = timeModMatch?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+            val timeModVal = timeModMatch?.groupValues?.get(2)?.toIntOrNull()
+
+            val timeRangeMatch = Regex("""^time=\[(\d+),(\d+)\]$""").matchEntire(lower)
+            val timeRangeStart = timeRangeMatch?.groupValues?.get(1)?.toIntOrNull()
+            val timeRangeEnd = timeRangeMatch?.groupValues?.get(2)?.toIntOrNull()
+
             val recognized = alwaysTrue != null ||
                 timeEq != null ||
                 timeGe != null ||
@@ -498,7 +577,11 @@ object CnsParser {
                 rsEq != null ||
                 rsNeq != null ||
                 varIdx != null ||
-                distOp != null
+                distOp != null ||
+                (numExplodOp != null && numExplodVal != null) ||
+                (numHelperOp != null && numHelperVal != null) ||
+                (timeModDiv != null && timeModVal != null) ||
+                (timeRangeStart != null && timeRangeEnd != null)
 
             TriggerCondition(
                 raw = trimmed,
@@ -528,7 +611,17 @@ object CnsParser {
                 varValue = varVal,
                 p2DistXOp = distOp,
                 p2DistXVal = distVal,
-                stateNoEquals = stNoEq
+                stateNoEquals = stNoEq,
+                numExplodId = numExplodId,
+                numExplodOp = numExplodOp,
+                numExplodVal = numExplodVal,
+                numHelperId = numHelperId,
+                numHelperOp = numHelperOp,
+                numHelperVal = numHelperVal,
+                timeModDiv = timeModDiv,
+                timeModVal = timeModVal,
+                timeRangeStart = timeRangeStart,
+                timeRangeEnd = timeRangeEnd
             )
         }
     }

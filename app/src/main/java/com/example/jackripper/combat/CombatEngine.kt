@@ -20,9 +20,9 @@ class CombatEngine(
     private val audioManager: CombatAudioSink
 ) {
     companion object {
-        const val STAGE_HALF_WIDTH = 340f
+        const val STAGE_HALF_WIDTH = 240f
         const val FLOOR_Y = 0f
-        const val PUSH_WIDTH = 30f
+        const val PUSH_WIDTH = 28f
         const val INITIAL_ROUND_SECONDS = 99
         const val TICKS_PER_SECOND = 60
     }
@@ -30,7 +30,7 @@ class CombatEngine(
     private val p1 = FighterRuntime(
         slot = 1,
         manifest = p1Manifest,
-        x = -125f,
+        x = -85f,
         y = FLOOR_Y,
         facing = 1,
         hp = p1Manifest.stats.life,
@@ -43,7 +43,7 @@ class CombatEngine(
     private val p2 = FighterRuntime(
         slot = 2,
         manifest = p2Manifest,
-        x = 125f,
+        x = 85f,
         y = FLOOR_Y,
         facing = -1,
         hp = p2Manifest.stats.life,
@@ -190,7 +190,7 @@ class CombatEngine(
     }
 
     private fun resetForNextRound() {
-        p1.x = -125f
+        p1.x = -85f
         p1.y = FLOOR_Y
         p1.velX = 0f
         p1.velY = 0f
@@ -200,7 +200,7 @@ class CombatEngine(
         p1.vars.fill(0)
         enterState(p1, 0)
 
-        p2.x = 125f
+        p2.x = 85f
         p2.y = FLOOR_Y
         p2.velX = 0f
         p2.velY = 0f
@@ -316,25 +316,31 @@ class CombatEngine(
         }
 
         // Apply physics
+        val prevY = f.y
         when {
-            f.y < FLOOR_Y || f.stateType == "A" || f.physics == "A" -> {
-                f.velY += f.manifest.stats.yAccel
+            f.y < FLOOR_Y || f.velY < 0f || f.physics == "A" -> {
+                if (f.y < FLOOR_Y || f.velY < 0f) {
+                    f.velY += f.manifest.stats.yAccel
+                }
                 f.x += f.velX
                 f.y += f.velY
                 if (f.y >= FLOOR_Y) {
                     f.y = FLOOR_Y
+                    val landedFromAir = prevY < FLOOR_Y
                     f.velY = 0f
-                    f.velX = 0f
-                    if (f.moveType == "H") {
-                        f.hitStunTicks = f.hitStunTicks.coerceAtMost(12)
-                    } else {
-                        enterState(f, 0)
+                    if (landedFromAir) {
+                        f.velX = 0f
+                        if (f.moveType == "H") {
+                            f.hitStunTicks = f.hitStunTicks.coerceAtMost(12)
+                        } else if (f.stateId >= 40) {
+                            enterState(f, 0)
+                        }
                     }
                 }
             }
             else -> {
                 f.x += f.velX
-                if (f.stateId !in listOf(20, 21, 100, 105)) {
+                if (f.stateId !in listOf(20, 21, 100, 105) && f.physics != "N") {
                     val friction = if (f.stateType == "C") f.manifest.stats.crouchFriction else f.manifest.stats.standFriction
                     f.velX *= friction
                     if (abs(f.velX) < 0.05f) f.velX = 0f
@@ -431,11 +437,16 @@ class CombatEngine(
             return
         }
 
+        val fwdSpeed = f.manifest.stats.walkFwd.coerceAtLeast(3.0f)
+        val backSpeed = f.manifest.stats.walkBack.coerceAtMost(-2.6f)
+        val runFwdSpeed = f.manifest.stats.runFwdX.coerceAtLeast(5.4f)
+        val runBackSpeed = f.manifest.stats.runBackX.coerceAtMost(-5.0f)
+
         // Detect double-tap forward/back for run/dash (100) and backstep (105)
         if (relX > 0 && prevRel <= 0) {
             if (tickCount - f.lastFwdTapTick <= 14L && 100 in f.manifest.states) {
                 enterState(f, 100)
-                f.velX = f.manifest.stats.runFwdX * f.facing
+                f.velX = runFwdSpeed * f.facing
                 f.lastFwdTapTick = -100L
                 return
             }
@@ -443,7 +454,7 @@ class CombatEngine(
         } else if (relX < 0 && prevRel >= 0) {
             if (tickCount - f.lastBackTapTick <= 14L && 105 in f.manifest.states) {
                 enterState(f, 105)
-                f.velX = f.manifest.stats.runBackX * f.facing
+                f.velX = runBackSpeed * f.facing
                 f.lastBackTapTick = -100L
                 return
             }
@@ -451,7 +462,7 @@ class CombatEngine(
         }
 
         if (f.stateId == 100 && relX > 0) {
-            f.velX = f.manifest.stats.runFwdX * f.facing
+            f.velX = runFwdSpeed * f.facing
             return
         }
         if (f.stateId == 105 && f.stateTime < 14) {
@@ -461,11 +472,11 @@ class CombatEngine(
         when {
             relX > 0 -> {
                 if (f.stateId != 20) enterState(f, 20)
-                f.velX = f.manifest.stats.walkFwd * f.facing
+                f.velX = fwdSpeed * f.facing
             }
             relX < 0 -> {
                 if (f.stateId != 21) enterState(f, 21)
-                f.velX = f.manifest.stats.walkBack * f.facing
+                f.velX = backSpeed * f.facing
             }
             else -> {
                 if (f.stateId != 0) enterState(f, 0)
@@ -478,6 +489,9 @@ class CombatEngine(
         val stateDef = f.manifest.states[f.stateId] ?: return
         stateDef.controllers.forEachIndexed { idx, ctrl ->
             if (!evaluateTriggers(f, ctrl, cmdBuffer)) return@forEachIndexed
+            val isRepeating = ctrl.triggers.any { grp ->
+                grp.any { it.timeModDiv != null || it.animElemEquals != null }
+            }
 
             when (ctrl.type) {
                 StateControllerType.CHANGE_ANIM -> {
@@ -487,7 +501,7 @@ class CombatEngine(
                     }
                 }
                 StateControllerType.VEL_SET -> {
-                    if (idx !in f.executedControllersInState || ctrl.triggers.any { grp -> grp.any { it.timeEquals != null } }) {
+                    if (isRepeating || idx !in f.executedControllersInState || ctrl.triggers.any { grp -> grp.any { it.timeEquals != null } }) {
                         ctrl.floatX?.let { f.velX = it * f.facing }
                         ctrl.floatY?.let { f.velY = it }
                         f.executedControllersInState.add(idx)
@@ -498,14 +512,14 @@ class CombatEngine(
                     ctrl.floatY?.let { f.velY += it }
                 }
                 StateControllerType.POS_ADD -> {
-                    if (idx !in f.executedControllersInState) {
+                    if (isRepeating || idx !in f.executedControllersInState) {
                         ctrl.floatX?.let { f.x += it * f.facing }
                         ctrl.floatY?.let { f.y = (f.y + it).coerceAtMost(FLOOR_Y) }
                         f.executedControllersInState.add(idx)
                     }
                 }
                 StateControllerType.POS_SET -> {
-                    if (idx !in f.executedControllersInState) {
+                    if (isRepeating || idx !in f.executedControllersInState) {
                         val opp = if (f.slot == 1) p2 else p1
                         if (ctrl.posType == "p2" || ctrl.stringValue?.contains("p2", ignoreCase = true) == true) {
                             val offsetX = ctrl.floatX ?: 0f
@@ -520,7 +534,7 @@ class CombatEngine(
                 StateControllerType.VAR_SET -> {
                     val vIdx = ctrl.varIndex
                     val vVal = ctrl.intValue
-                    if (idx !in f.executedControllersInState && vIdx != null && vVal != null && vIdx in f.vars.indices) {
+                    if ((isRepeating || idx !in f.executedControllersInState) && vIdx != null && vVal != null && vIdx in f.vars.indices) {
                         f.vars[vIdx] = vVal
                         f.executedControllersInState.add(idx)
                     }
@@ -528,7 +542,7 @@ class CombatEngine(
                 StateControllerType.VAR_ADD -> {
                     val vIdx = ctrl.varIndex
                     val vVal = ctrl.intValue
-                    if (idx !in f.executedControllersInState && vIdx != null && vVal != null && vIdx in f.vars.indices) {
+                    if ((isRepeating || idx !in f.executedControllersInState) && vIdx != null && vVal != null && vIdx in f.vars.indices) {
                         f.vars[vIdx] += vVal
                         f.executedControllersInState.add(idx)
                     }
@@ -546,7 +560,7 @@ class CombatEngine(
                     }
                 }
                 StateControllerType.PLAY_SND -> {
-                    if (idx !in f.executedControllersInState) {
+                    if (isRepeating || idx !in f.executedControllersInState) {
                         ctrl.spriteKey?.let { key ->
                             audioManager.playCharacterSound("p${f.slot}", key)
                         }
@@ -554,7 +568,7 @@ class CombatEngine(
                     }
                 }
                 StateControllerType.HIT_DEF -> {
-                    if (idx !in f.executedControllersInState && ctrl.hitDef != null) {
+                    if ((isRepeating || idx !in f.executedControllersInState) && ctrl.hitDef != null) {
                         f.activeHitDef = ctrl.hitDef
                         f.hitConnectedInState = false
                         f.executedControllersInState.add(idx)
@@ -563,7 +577,7 @@ class CombatEngine(
                 StateControllerType.PROJECTILE -> {
                     val proj = ctrl.projectile
                     val key = "${f.stateId}:$idx"
-                    if (proj != null && key !in f.firedProjectilesInState) {
+                    if (proj != null && (isRepeating || key !in f.firedProjectilesInState)) {
                         f.firedProjectilesInState.add(key)
                         projectiles.add(
                             ActiveProjectile(
@@ -586,7 +600,7 @@ class CombatEngine(
                 }
                 StateControllerType.EXPLOD -> {
                     val spec = ctrl.explod
-                    if (spec != null && idx !in f.executedControllersInState && explods.size < 28) {
+                    if (spec != null && (isRepeating || idx !in f.executedControllersInState) && explods.size < 28) {
                         val opp = if (f.slot == 1) p2 else p1
                         val baseX = when (spec.posType) {
                             "p2" -> opp.x
@@ -596,6 +610,8 @@ class CombatEngine(
                         }
                         val baseY = if (spec.posType == "p2") opp.y else f.y
                         val spawnFacing = if (spec.facing < 0) -f.facing else f.facing
+                        val bindTargetP1 = spec.posType == "p1" || spec.posType == "front" || spec.posType == "back"
+                        val effectiveBind = if (bindTargetP1) spec.bindTime else 0
                         explods.add(
                             ActiveExplod(
                                 uid = nextExplodUid++,
@@ -611,7 +627,10 @@ class CombatEngine(
                                 scaleX = spec.scaleX,
                                 scaleY = spec.scaleY,
                                 sprPriority = spec.sprPriority,
-                                remainingTicks = spec.removeTime
+                                remainingTicks = spec.removeTime,
+                                bindRemaining = effectiveBind,
+                                ownerOffsetX = (baseX - f.x) + spec.posX * f.facing,
+                                ownerOffsetY = (baseY - f.y) + spec.posY
                             )
                         )
                         f.executedControllersInState.add(idx)
@@ -735,6 +754,24 @@ class CombatEngine(
             val opp = if (f.slot == 1) p2 else p1
             val dist = (opp.x - f.x) * f.facing
             if (!compareFloat(dist, cond.p2DistXOp, cond.p2DistXVal)) return false
+        }
+        if (cond.numExplodOp != null && cond.numExplodVal != null) {
+            val count = explods.count {
+                it.ownerSlot == f.slot && (cond.numExplodId == null || cond.numExplodId == -1 || it.explodId == cond.numExplodId)
+            }
+            if (!compareInt(count, cond.numExplodOp, cond.numExplodVal)) return false
+        }
+        if (cond.numHelperOp != null && cond.numHelperVal != null) {
+            val count = helpers.count {
+                it.ownerSlot == f.slot && (cond.numHelperId == null || cond.numHelperId == -1 || it.helperId == cond.numHelperId)
+            }
+            if (!compareInt(count, cond.numHelperOp, cond.numHelperVal)) return false
+        }
+        if (cond.timeModDiv != null && cond.timeModVal != null) {
+            if (f.stateTime % cond.timeModDiv != cond.timeModVal) return false
+        }
+        if (cond.timeRangeStart != null && cond.timeRangeEnd != null) {
+            if (f.stateTime !in cond.timeRangeStart..cond.timeRangeEnd) return false
         }
         return true
     }
@@ -861,11 +898,29 @@ class CombatEngine(
             } else {
                 val idx = explods.indexOf(e)
                 if (idx >= 0) {
+                    val helperParent = e.helperUid?.let { uid -> helpers.firstOrNull { it.uid == uid } }
+                    val bound = e.bindRemaining != 0 && (e.helperUid == null || helperParent != null)
+                    val nextX = if (bound) {
+                        (helperParent?.x ?: owner.x) + e.ownerOffsetX
+                    } else {
+                        e.x + e.velX
+                    }
+                    val nextY = if (bound) {
+                        (helperParent?.y ?: owner.y) + e.ownerOffsetY
+                    } else {
+                        e.y + e.velY
+                    }
+                    val nextBind = when {
+                        !bound -> 0
+                        e.bindRemaining > 0 -> e.bindRemaining - 1
+                        else -> -1
+                    }
                     explods[idx] = e.copy(
-                        x = e.x + e.velX,
-                        y = e.y + e.velY,
+                        x = nextX,
+                        y = nextY,
                         animState = newAnim,
-                        remainingTicks = nextRemaining
+                        remainingTicks = nextRemaining,
+                        bindRemaining = nextBind
                     )
                 }
             }
@@ -953,7 +1008,11 @@ class CombatEngine(
                                         scaleX = spec.scaleX,
                                         scaleY = spec.scaleY,
                                         sprPriority = spec.sprPriority,
-                                        remainingTicks = spec.removeTime
+                                        remainingTicks = spec.removeTime,
+                                        bindRemaining = spec.bindTime,
+                                        ownerOffsetX = spec.posX * h.facing,
+                                        ownerOffsetY = spec.posY,
+                                        helperUid = h.uid
                                     )
                                 )
                                 h.executedControllersInState.add(idx)
@@ -1024,6 +1083,24 @@ class CombatEngine(
         if (cond.p2DistXOp != null && cond.p2DistXVal != null) {
             val dist = (opp.x - h.x) * h.facing
             if (!compareFloat(dist, cond.p2DistXOp, cond.p2DistXVal)) return false
+        }
+        if (cond.numExplodOp != null && cond.numExplodVal != null) {
+            val count = explods.count {
+                it.ownerSlot == h.ownerSlot && (cond.numExplodId == null || cond.numExplodId == -1 || it.explodId == cond.numExplodId)
+            }
+            if (!compareInt(count, cond.numExplodOp, cond.numExplodVal)) return false
+        }
+        if (cond.numHelperOp != null && cond.numHelperVal != null) {
+            val count = helpers.count {
+                it.ownerSlot == h.ownerSlot && (cond.numHelperId == null || cond.numHelperId == -1 || it.helperId == cond.numHelperId)
+            }
+            if (!compareInt(count, cond.numHelperOp, cond.numHelperVal)) return false
+        }
+        if (cond.timeModDiv != null && cond.timeModVal != null) {
+            if (h.stateTime % cond.timeModDiv != cond.timeModVal) return false
+        }
+        if (cond.timeRangeStart != null && cond.timeRangeEnd != null) {
+            if (h.stateTime !in cond.timeRangeStart..cond.timeRangeEnd) return false
         }
         return true
     }

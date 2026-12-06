@@ -141,7 +141,17 @@ data class TriggerCondition(
     val varValue: Int? = null,
     val p2DistXOp: String? = null,
     val p2DistXVal: Float? = null,
-    val stateNoEquals: Int? = null
+    val stateNoEquals: Int? = null,
+    val numExplodId: Int? = null,
+    val numExplodOp: String? = null,
+    val numExplodVal: Int? = null,
+    val numHelperId: Int? = null,
+    val numHelperOp: String? = null,
+    val numHelperVal: Int? = null,
+    val timeModDiv: Int? = null,
+    val timeModVal: Int? = null,
+    val timeRangeStart: Int? = null,
+    val timeRangeEnd: Int? = null
 )
 
 enum class StateControllerType {

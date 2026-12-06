@@ -2,6 +2,8 @@ package com.example.jackripper.mugen
 
 import com.example.jackripper.manifest.CharacterStats
 import com.example.jackripper.manifest.ComponentReport
+import com.example.jackripper.manifest.ExplodSpec
+import com.example.jackripper.manifest.HelperSpec
 import com.example.jackripper.manifest.HitDefSpec
 import com.example.jackripper.manifest.ProjectileSpec
 import com.example.jackripper.manifest.SpriteKey
@@ -237,29 +239,60 @@ object CnsParser {
             "velset" -> StateControllerType.VEL_SET
             "veladd" -> StateControllerType.VEL_ADD
             "posadd" -> StateControllerType.POS_ADD
+            "posset" -> StateControllerType.POS_SET
             "hitdef" -> StateControllerType.HIT_DEF
             "projectile" -> StateControllerType.PROJECTILE
+            "explod" -> StateControllerType.EXPLOD
+            "removeexplod" -> StateControllerType.REMOVE_EXPLOD
+            "helper" -> StateControllerType.HELPER
+            "destroyself" -> StateControllerType.DESTROY_SELF
+            "varset" -> StateControllerType.VAR_SET
+            "varadd" -> StateControllerType.VAR_ADD
             "playsnd" -> StateControllerType.PLAY_SND
             "ctrlset" -> StateControllerType.CTRL_SET
             "statetypeset" -> StateControllerType.STATE_TYPE_SET
             "selfstate" -> StateControllerType.SELF_STATE
             "hitvelset" -> StateControllerType.HIT_VEL_SET
             "poweradd" -> StateControllerType.POWER_ADD
+            "null", "assertspecial", "nothitby", "hitby", "angledraw", "angleset",
+            "afterimage", "afterimagetime", "playerpush", "sprpriority", "turn",
+            "pause", "superpause", "bgpalfx", "palfx", "envshake", "trans",
+            "screenbound", "width", "bindtoparent", "bindtotarget", "attackdist",
+            "velmul" -> StateControllerType.COSMETIC_NOOP
             else -> {
-                if (rawType.isNotBlank() && normType !in setOf("null", "assertspecial", "nothitby")) {
+                if (rawType.isNotBlank()) {
                     unsupported.add(rawType)
                 }
                 StateControllerType.UNSUPPORTED
             }
         }
 
-        val intVal = props["value"]?.toIntOrNull()
+        // Handle VarSet / VarAdd syntax: either v = 5, value = 1 OR var(5) = 1
+        var varIndex = props["v"]?.toIntOrNull()
+        var varIntVal = props["value"]?.toIntOrNull()
+        if (type == StateControllerType.VAR_SET || type == StateControllerType.VAR_ADD) {
+            if (varIndex == null) {
+                val varEntry = props.entries.firstOrNull { it.key.startsWith("var(") && it.key.endsWith(")") }
+                if (varEntry != null) {
+                    varIndex = varEntry.key.removePrefix("var(").removeSuffix(")").trim().toIntOrNull()
+                    varIntVal = varEntry.value.trim().toIntOrNull()
+                }
+            }
+        }
+
+        val intVal = when (type) {
+            StateControllerType.VAR_SET, StateControllerType.VAR_ADD -> varIntVal
+            StateControllerType.REMOVE_EXPLOD -> props["id"]?.toIntOrNull()
+            else -> props["value"]?.toIntOrNull() ?: props["anim"]?.toIntOrNull()
+        }
         val floatX = props["x"]?.toFloatOrNull()
         val floatY = props["y"]?.toFloatOrNull()
         val sndKey = parsePairKey(props["value"])
 
         val hitDef = if (type == StateControllerType.HIT_DEF) parseHitDef(props) else null
         val projectile = if (type == StateControllerType.PROJECTILE) parseProjectile(props) else null
+        val explod = if (type == StateControllerType.EXPLOD) parseExplod(props) else null
+        val helper = if (type == StateControllerType.HELPER) parseHelper(props) else null
 
         return StateController(
             label = label,
@@ -271,9 +304,13 @@ object CnsParser {
             floatY = floatY,
             spriteKey = sndKey,
             boolValue = props["value"]?.let { it == "1" || it.equals("true", true) },
-            stringValue = props["statetype"] ?: props["value"],
+            stringValue = props["statetype"] ?: props["value"] ?: props["x"],
             hitDef = hitDef,
-            projectile = projectile
+            projectile = projectile,
+            explod = explod,
+            helper = helper,
+            varIndex = varIndex,
+            posType = props["postype"]?.lowercase()
         )
     }
 
@@ -323,6 +360,45 @@ object CnsParser {
         )
     }
 
+    private fun parseExplod(props: Map<String, String>): ExplodSpec? {
+        val anim = props["anim"]?.toIntOrNull() ?: return null
+        val pos = props["pos"]?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }
+        val vel = props["vel"]?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }
+        val scl = props["scale"]?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }
+        return ExplodSpec(
+            anim = anim,
+            id = props["id"]?.toIntOrNull() ?: 0,
+            posX = pos?.getOrNull(0) ?: 0f,
+            posY = pos?.getOrNull(1) ?: 0f,
+            posType = props["postype"]?.lowercase() ?: "p1",
+            velX = vel?.getOrNull(0) ?: 0f,
+            velY = vel?.getOrNull(1) ?: 0f,
+            scaleX = scl?.getOrNull(0) ?: 1f,
+            scaleY = scl?.getOrNull(1) ?: 1f,
+            removeTime = props["removetime"]?.toIntOrNull() ?: -2,
+            sprPriority = props["sprpriority"]?.toIntOrNull() ?: 2,
+            bindTime = props["bindtime"]?.toIntOrNull() ?: 1,
+            facing = props["facing"]?.toIntOrNull() ?: 1
+        )
+    }
+
+    private fun parseHelper(props: Map<String, String>): HelperSpec? {
+        val stateNo = props["stateno"]?.toIntOrNull() ?: return null
+        val pos = props["pos"]?.split(',')?.mapNotNull { it.trim().toFloatOrNull() }
+        val scl = props["size.xscale"]?.toFloatOrNull() ?: 1f
+        val scy = props["size.yscale"]?.toFloatOrNull() ?: 1f
+        return HelperSpec(
+            helperId = props["id"]?.toIntOrNull() ?: 0,
+            stateNo = stateNo,
+            posX = pos?.getOrNull(0) ?: 0f,
+            posY = pos?.getOrNull(1) ?: 0f,
+            posType = props["postype"]?.lowercase() ?: "p1",
+            scaleX = scl,
+            scaleY = scy,
+            facing = props["facing"]?.toIntOrNull() ?: 1
+        )
+    }
+
     private fun parsePairKey(raw: String?): SpriteKey? {
         if (raw == null) return null
         val cleaned = raw.trim().removePrefix("S").removePrefix("s")
@@ -363,8 +439,11 @@ object CnsParser {
                 else -> Regex("""^time=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             }
             val timeGe = Regex("""^time>=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val timeGt = Regex("""^time>(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val timeLt = Regex("""^time<(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val animTimeEq = Regex("""^animtime=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val animElemEq = Regex("""^animelem=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
+            val animElemGe = Regex("""^animelem>=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val cmdEq = Regex("""^command="([^"]+)"$""", RegexOption.IGNORE_CASE)
                 .matchEntire(trimmed.replace(" ", ""))?.groupValues?.get(1)
             val velYGe = Regex("""^vely>=(-?\d+(?:\.\d+)?)$""").matchEntire(lower)?.groupValues?.get(1)?.toFloatOrNull()
@@ -373,6 +452,8 @@ object CnsParser {
             val reqHit = lower == "movehit" || lower == "movehit=1"
             val minPow = Regex("""^power>=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val stTypeEq = Regex("""^statetype=([scali])$""").matchEntire(lower)?.groupValues?.get(1)?.uppercase()
+            val stTypeNeq = Regex("""^statetype!=([scali])$""").matchEntire(lower)?.groupValues?.get(1)?.uppercase()
+            val stNoEq = Regex("""^stateno=(-?\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val reqCtrl = when (lower) {
                 "ctrl=1", "ctrl" -> true
                 "ctrl=0", "!ctrl" -> false
@@ -386,11 +467,23 @@ object CnsParser {
             val rsEq = Regex("""^roundstate=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
             val rsNeq = Regex("""^roundstate!=(\d+)$""").matchEntire(lower)?.groupValues?.get(1)?.toIntOrNull()
 
+            val varMatch = Regex("""^var\((\d+)\)(!=|>=|<=|=|>|<)(-?\d+)$""").matchEntire(lower)
+            val varIdx = varMatch?.groupValues?.get(1)?.toIntOrNull()
+            val varOp = varMatch?.groupValues?.get(2)
+            val varVal = varMatch?.groupValues?.get(3)?.toIntOrNull()
+
+            val distMatch = Regex("""^p2(?:body)?distx(!=|>=|<=|=|>|<)(-?\d+(?:\.\d+)?)$""").matchEntire(lower)
+            val distOp = distMatch?.groupValues?.get(1)
+            val distVal = distMatch?.groupValues?.get(2)?.toFloatOrNull()
+
             val recognized = alwaysTrue != null ||
                 timeEq != null ||
                 timeGe != null ||
+                timeGt != null ||
+                timeLt != null ||
                 animTimeEq != null ||
                 animElemEq != null ||
+                animElemGe != null ||
                 cmdEq != null ||
                 velYGe != null ||
                 posYGe != null ||
@@ -398,10 +491,14 @@ object CnsParser {
                 reqHit ||
                 minPow != null ||
                 stTypeEq != null ||
+                stTypeNeq != null ||
+                stNoEq != null ||
                 reqCtrl != null ||
                 aliveEq != null ||
                 rsEq != null ||
-                rsNeq != null
+                rsNeq != null ||
+                varIdx != null ||
+                distOp != null
 
             TriggerCondition(
                 raw = trimmed,
@@ -409,8 +506,11 @@ object CnsParser {
                 alwaysTrue = alwaysTrue,
                 timeEquals = timeEq,
                 timeGreaterOrEqual = timeGe,
+                timeGreaterThan = timeGt,
+                timeLessThan = timeLt,
                 animTimeEquals = animTimeEq,
                 animElemEquals = animElemEq,
+                animElemGreaterOrEqual = animElemGe,
                 commandEquals = cmdEq,
                 velYGreaterOrEqual = velYGe,
                 posYGreaterOrEqual = posYGe,
@@ -418,10 +518,17 @@ object CnsParser {
                 requireMoveHit = reqHit,
                 minPower = minPow,
                 stateTypeEquals = stTypeEq,
+                stateTypeNotEquals = stTypeNeq,
                 requireCtrl = reqCtrl,
                 aliveEquals = aliveEq,
                 roundStateEquals = rsEq,
-                roundStateNotEquals = rsNeq
+                roundStateNotEquals = rsNeq,
+                varIndex = varIdx,
+                varOp = varOp,
+                varValue = varVal,
+                p2DistXOp = distOp,
+                p2DistXVal = distVal,
+                stateNoEquals = stNoEq
             )
         }
     }

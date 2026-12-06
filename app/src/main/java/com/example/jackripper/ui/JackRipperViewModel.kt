@@ -144,7 +144,11 @@ class JackRipperViewModel(application: Application) : AndroidViewModel(applicati
             try {
                 val maxDim = settings.value.renderQuality.maxSpriteDimension
                 val p1Assets = registry.loadBattleAssets(p1, maxDim)
-                val p2Assets = registry.loadBattleAssets(p2, maxDim)
+                val p2Assets = if (p1.id == p2.id) {
+                    p1Assets.copy(manifest = p2, ownsBitmaps = false)
+                } else {
+                    registry.loadBattleAssets(p2, maxDim)
+                }
                 audioManager.loadCharacterSounds("p1", p1Assets.sounds)
                 audioManager.loadCharacterSounds("p2", p2Assets.sounds)
                 _battleSession.value = BattleSessionState(

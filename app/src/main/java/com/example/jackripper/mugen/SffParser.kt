@@ -96,10 +96,11 @@ object SffParser {
             SpriteKey(9000, 0),
             SpriteKey(0, 0),
             SpriteKey(0, 1)
-        )
+        ),
+        maxDimension: Int = 160
     ): DecodedSprite? {
         val header = inspectSff(sffBytes)
-        if (header.errors.isNotEmpty() || header.availableKeys.isEmpty()) return null
+        if (header.errors.isEmpty().not() || header.availableKeys.isEmpty()) return null
 
         val target = preferredKeys.firstOrNull { it in header.availableKeys }
             ?: header.availableKeys.firstOrNull { it.group == 0 }
@@ -114,7 +115,7 @@ object SffParser {
         val decoded = decodeAllSprites(
             sffBytes = sffBytes,
             externalActBytes = externalActBytes,
-            maxDimension = 512,
+            maxDimension = maxDimension,
             filterKeys = keysNeeded
         )
         return decoded[target] ?: decoded.values.firstOrNull()

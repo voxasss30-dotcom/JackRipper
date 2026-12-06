@@ -196,8 +196,8 @@ class MugenBundleImporter(private val storageManager: JackRipperStorageManager) 
         if (sndFile != null) {
             val sndBytes = storageManager.readBytes(sndFile.uri)
             if (sndBytes != null) {
-                val sndRes = SndParser.parse(sndBytes, sndFile.relativePath)
-                sndSummary = SndSummary(sndRes.sounds.size, sndFile.uri, sndRes.report.warnings)
+                val sndRes = SndParser.inspectSnd(sndBytes, sndFile.relativePath)
+                sndSummary = SndSummary(sndRes.soundCount, sndFile.uri, sndRes.report.warnings)
                 reports.add(sndRes.report)
             } else {
                 reports.add(

@@ -15,6 +15,7 @@ import com.example.jackripper.manifest.MappedMoveset
 import com.example.jackripper.manifest.SffIndexSummary
 import com.example.jackripper.manifest.SndSummary
 import com.example.jackripper.manifest.SpriteKey
+import com.example.jackripper.manifest.StateControllerType
 import com.example.jackripper.manifest.StateDefinition
 import com.example.jackripper.mugen.AirParser
 import com.example.jackripper.mugen.CmdParser
@@ -125,6 +126,11 @@ class MugenParsersTest {
             [State 1000, HelperTest]
             type = Helper
             trigger1 = Time = 1
+            stateno = 1010
+
+            [State 1000, UnsupportedTest]
+            type = TargetBind
+            trigger1 = Time = 2
 
             [State 1000, End]
             type = ChangeState
@@ -138,10 +144,12 @@ class MugenParsersTest {
         assertEquals(1200, res.stats.life)
         assertEquals(115, res.stats.attack)
         val st = res.states[1000]!!
-        assertEquals(3, st.controllers.size)
+        assertEquals(4, st.controllers.size)
         assertNotNull(st.controllers[0].projectile)
         assertEquals(80, st.controllers[0].projectile!!.hitDef.damage)
-        assertTrue(res.report.warnings.any { it.contains("Helper") })
+        assertEquals(StateControllerType.HELPER, st.controllers[1].type)
+        assertEquals(1010, st.controllers[1].helper?.stateNo)
+        assertTrue(res.report.warnings.any { it.contains("TargetBind") })
     }
 
     @Test
@@ -182,9 +190,13 @@ class MugenParsersTest {
     }
 
     @Test
-    fun `snd parser extracts riff wav clip`() {
+    fun `snd parser extracts riff wav clip and inspectSnd counts entries`() {
         val fakeWav = "RIFF\u0024\u0000\u0000\u0000WAVEfmt ".toByteArray(Charsets.US_ASCII)
         val snd = buildMinimalSnd(group = 5, item = 0, wav = fakeWav)
+
+        val inspect = SndParser.inspectSnd(snd, "sounds.snd")
+        assertTrue(inspect.report.parsed)
+        assertEquals(1, inspect.soundCount)
 
         val res = SndParser.parse(snd, "sounds.snd")
         assertTrue(res.report.parsed)
@@ -239,13 +251,14 @@ class MugenParsersTest {
 
             [State 200, AIOnly]
             type = ChangeState
-            trigger1 = var(59) > 0
+            trigger1 = AiLevel > 0
             value = 1000
 
             [State 200, FightOnly]
             type = CtrlSet
             trigger1 = RoundState = 2
             trigger1 = Time = 0
+            trigger1 = var(59) > 0
             value = 1
         """.trimIndent()
         val res = CnsParser.parse(listOf("moves.cns" to cns))
@@ -253,6 +266,8 @@ class MugenParsersTest {
         assertFalse(st.controllers[0].triggers[0][0].isRecognized)
         assertTrue(st.controllers[1].triggers[0][0].isRecognized)
         assertEquals(2, st.controllers[1].triggers[0][0].roundStateEquals)
+        assertTrue(st.controllers[1].triggers[0][2].isRecognized)
+        assertEquals(59, st.controllers[1].triggers[0][2].varIndex)
     }
 
     @Test
@@ -328,6 +343,102 @@ class MugenParsersTest {
 
         val atkSnap = engine.stepTick(InputState(justC = true))
         assertEquals(1000, atkSnap.p1.stateId)
+    }
+
+    @Test
+    fun `combat engine executes helper explod varset and posset p2 teleport`() {
+        val cns = """
+            [Statedef 1200]
+            type = S
+            movetype = A
+            anim = 1200
+            ctrl = 0
+
+            [State 1200, MarkVar]
+            type = VarSet
+            trigger1 = Time = 0
+            v = 2
+            value = 1
+
+            [State 1200, TeleportBehind]
+            type = PosSet
+            trigger1 = var(2) = 1
+            trigger1 = Time = 1
+            postype = p2
+            x = -35
+            y = 0
+
+            [State 1200, SpawnFx]
+            type = Explod
+            trigger1 = Time = 1
+            anim = 1205
+            pos = 0, -40
+            removetime = 10
+
+            [State 1200, SpawnClone]
+            type = Helper
+            trigger1 = Time = 1
+            stateno = 1210
+            postype = p2
+            pos = 0, 0
+
+            [Statedef 1210]
+            type = A
+            movetype = A
+            anim = 1210
+
+            [State 1210, Hit]
+            type = HitDef
+            trigger1 = Time = 0
+            damage = 75, 5
+        """.trimIndent()
+
+        val air = """
+            [Begin Action 0]
+            0, 0, 0, 0, 5
+            [Begin Action 1200]
+            0, 0, 0, 0, 20
+            [Begin Action 1205]
+            0, 0, 0, 0, 10
+            [Begin Action 1210]
+            Clsn1: 1
+              Clsn1[0] = -40, -80, 40, 0
+            0, 0, 0, 0, 10
+        """.trimIndent()
+
+        val cnsRes = CnsParser.parse(listOf("specials.cns" to cns))
+        val airRes = AirParser.parse(air, "anim.air")
+        val manifest = CharacterManifest(
+            id = "minato_test",
+            folderName = "Minato",
+            folderDocId = "doc",
+            defFileName = "minato.def",
+            metadata = DefMetadata("Minato", "Minato", "Author", "", "1.0", null, null, emptyList(), null, null, null, null, emptyList()),
+            stats = CharacterStats(),
+            animations = airRes.actions,
+            states = cnsRes.states,
+            commands = emptyList(),
+            commandTriggers = emptyList(),
+            moveset = MappedMoveset(1200, 1200, 1200, 1200, 1200, 1200, 1200),
+            sffSummary = SffIndexSummary("2.0", 1, 1, null, null, null, emptyList()),
+            sndSummary = SndSummary(0, null, emptyList()),
+            importReport = CharacterImportReport(CompatibilityStatus.VALID, emptyList(), emptyList())
+        )
+        val noOpAudio = object : CombatAudioSink {
+            override fun playCharacterSound(ownerId: String, key: SpriteKey) = Unit
+            override fun playSynthHit(heavy: Boolean) = Unit
+            override fun playSynthGuard() = Unit
+            override fun playKoSignal() = Unit
+        }
+        val engine = CombatEngine(manifest, manifest, MatchMode.TRAINING, noOpAudio)
+        engine.stepTick(InputState(justC = true)) // Time = 0: VarSet v=2 -> 1
+        val snap2 = engine.stepTick(InputState()) // Time = 1: PosSet near p2 + Explod + Helper
+        assertTrue(snap2.p1.x > 0f)
+        assertEquals(1, snap2.explods.size)
+        assertEquals(1, snap2.helpers.size)
+
+        val snap3 = engine.stepTick(InputState()) // Helper hitbox hits P2
+        assertTrue(snap3.p2.hp < snap3.p2.maxHp)
     }
 
     private fun buildMinimal8BitPcx(width: Int, height: Int, pixelColorIndex: Int): ByteArray {

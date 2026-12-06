@@ -15,9 +15,11 @@ import kotlinx.coroutines.withContext
 data class LoadedFighterAssets(
     val manifest: CharacterManifest,
     val sprites: Map<SpriteKey, DecodedSprite>,
-    val sounds: Map<SpriteKey, ByteArray>
+    val sounds: Map<SpriteKey, ByteArray>,
+    val ownsBitmaps: Boolean = true
 ) {
     fun release() {
+        if (!ownsBitmaps) return
         val seen = HashSet<android.graphics.Bitmap>()
         sprites.values.forEach { spr ->
             if (seen.add(spr.bitmap) && !spr.bitmap.isRecycled) {

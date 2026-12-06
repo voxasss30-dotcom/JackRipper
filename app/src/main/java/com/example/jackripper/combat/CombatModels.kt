@@ -43,6 +43,43 @@ data class HitSparkEffect(
     val maxTicks: Int
 )
 
+data class ActiveExplod(
+    val uid: Int,
+    val explodId: Int,
+    val ownerSlot: Int,
+    val animId: Int,
+    val animState: AnimationPlaybackState,
+    val x: Float,
+    val y: Float,
+    val velX: Float,
+    val velY: Float,
+    val facing: Int,
+    val scaleX: Float,
+    val scaleY: Float,
+    val sprPriority: Int,
+    val remainingTicks: Int
+)
+
+data class ActiveHelper(
+    val uid: Int,
+    val helperId: Int,
+    val ownerSlot: Int,
+    var stateId: Int,
+    var stateTime: Int = 0,
+    var animState: AnimationPlaybackState,
+    var x: Float,
+    var y: Float,
+    var velX: Float = 0f,
+    var velY: Float = 0f,
+    var facing: Int,
+    val scaleX: Float,
+    val scaleY: Float,
+    var activeHitDef: HitDefSpec? = null,
+    var hitConnectedInState: Boolean = false,
+    val executedControllersInState: MutableSet<Int> = mutableSetOf(),
+    val vars: IntArray = IntArray(60)
+)
+
 data class FighterRuntime(
     val slot: Int, // 1 or 2
     val manifest: CharacterManifest,
@@ -72,7 +109,11 @@ data class FighterRuntime(
     var hitsLanded: Int = 0,
     var comboCounter: Int = 0,
     var firedProjectilesInState: MutableSet<String> = mutableSetOf(),
-    var executedControllersInState: MutableSet<Int> = mutableSetOf()
+    var executedControllersInState: MutableSet<Int> = mutableSetOf(),
+    val vars: IntArray = IntArray(60),
+    var prevRelDirX: Int = 0,
+    var lastFwdTapTick: Long = -100L,
+    var lastBackTapTick: Long = -100L
 )
 
 data class FighterSnapshot(
@@ -109,6 +150,8 @@ data class BattleRenderSnapshot(
     val p1: FighterSnapshot,
     val p2: FighterSnapshot,
     val projectiles: List<ActiveProjectile>,
+    val explods: List<ActiveExplod> = emptyList(),
+    val helpers: List<ActiveHelper> = emptyList(),
     val sparks: List<HitSparkEffect>,
     val winnerSlot: Int? // 1, 2, or 0 for draw
 )

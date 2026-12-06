@@ -19,7 +19,8 @@ object StageRenderer {
     fun drawTrainingStage(
         scope: DrawScope,
         floorScreenY: Float,
-        worldToScreenScale: Float
+        worldToScreenScale: Float,
+        cameraX: Float = 0f
     ) = with(scope) {
         val w = size.width
         val h = size.height
@@ -27,11 +28,13 @@ object StageRenderer {
         // Neutral training wall backdrop
         drawRect(color = bgColor, topLeft = Offset.Zero, size = Size(w, floorScreenY))
 
-        // Crisp square grid on training wall (static camera, no parallax)
+        val centerX = w * 0.5f - cameraX * worldToScreenScale
+
+        // Crisp square grid on training wall
         val minorStep = (24f * worldToScreenScale).coerceAtLeast(16f)
         val majorStep = minorStep * 4f
 
-        var gx = (w * 0.5f) % minorStep
+        var gx = ((centerX % minorStep) + minorStep) % minorStep
         while (gx < w) {
             drawLine(wallGridMinor, Offset(gx, 0f), Offset(gx, floorScreenY), strokeWidth = 1f)
             gx += minorStep
@@ -43,15 +46,14 @@ object StageRenderer {
         }
 
         // Major grid lines centered on arena origin
-        val centerX = w * 0.5f
         var mx = centerX
         while (mx < w) {
-            drawLine(wallGridMajor, Offset(mx, 0f), Offset(mx, floorScreenY), strokeWidth = 1.5f)
+            if (mx >= 0f) drawLine(wallGridMajor, Offset(mx, 0f), Offset(mx, floorScreenY), strokeWidth = 1.5f)
             mx += majorStep
         }
         mx = centerX - majorStep
         while (mx > 0f) {
-            drawLine(wallGridMajor, Offset(mx, 0f), Offset(mx, floorScreenY), strokeWidth = 1.5f)
+            if (mx <= w) drawLine(wallGridMajor, Offset(mx, 0f), Offset(mx, floorScreenY), strokeWidth = 1.5f)
             mx -= majorStep
         }
         var my = floorScreenY - majorStep
@@ -70,7 +72,7 @@ object StageRenderer {
         // Perspective floor lines radiating cleanly from vanishing center above horizon
         val vanishY = floorScreenY - h * 0.38f
         val floorSpan = w * 0.1f
-        for (i in -8..8) {
+        for (i in -10..10) {
             val topX = centerX + i * floorSpan * 0.55f
             val slope = (topX - centerX) / (floorScreenY - vanishY).coerceAtLeast(1f)
             val botX = centerX + slope * (h - vanishY)

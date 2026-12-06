@@ -58,6 +58,8 @@ class CombatEngine(
     private val aiController = CombatAiController()
 
     private val projectiles = mutableListOf<ActiveProjectile>()
+    private val explods = mutableListOf<ActiveExplod>()
+    private val helpers = mutableListOf<ActiveHelper>()
     private val sparks = mutableListOf<HitSparkEffect>()
 
     private var tickCount = 0L
@@ -67,6 +69,8 @@ class CombatEngine(
     private var timerTicks = INITIAL_ROUND_SECONDS * TICKS_PER_SECOND
     private var totalMatchTicks = 0
     private var nextProjectileId = 1
+    private var nextExplodUid = 1
+    private var nextHelperUid = 1
     private var nextSparkId = 1
     private var winnerSlot: Int? = null
     private var trainingRefillDelay = 0
@@ -107,6 +111,8 @@ class CombatEngine(
 
                 resolvePushCollision()
                 stepProjectiles()
+                stepHelpers()
+                stepExplods()
                 resolveCombatCollisions()
                 stepSparks()
 
@@ -191,6 +197,7 @@ class CombatEngine(
         p1.facing = 1
         p1.hp = p1.maxHp
         p1.trailHp = p1.maxHp.toFloat()
+        p1.vars.fill(0)
         enterState(p1, 0)
 
         p2.x = 125f
@@ -200,9 +207,12 @@ class CombatEngine(
         p2.facing = -1
         p2.hp = p2.maxHp
         p2.trailHp = p2.maxHp.toFloat()
+        p2.vars.fill(0)
         enterState(p2, 0)
 
         projectiles.clear()
+        explods.clear()
+        helpers.clear()
         sparks.clear()
         p1CmdBuffer.clear()
         p2CmdBuffer.clear()
@@ -324,7 +334,7 @@ class CombatEngine(
             }
             else -> {
                 f.x += f.velX
-                if (f.stateId !in listOf(20, 21)) {
+                if (f.stateId !in listOf(20, 21, 100, 105)) {
                     val friction = if (f.stateType == "C") f.manifest.stats.crouchFriction else f.manifest.stats.standFriction
                     f.velX *= friction
                     if (abs(f.velX) < 0.05f) f.velX = 0f
@@ -397,6 +407,9 @@ class CombatEngine(
         if (f.y < FLOOR_Y) return
 
         val relX = input.dirX * f.facing
+        val prevRel = f.prevRelDirX
+        f.prevRelDirX = relX
+
         if (input.dirY < 0) {
             enterState(f, 40)
             f.velY = f.manifest.stats.jumpNeuY
@@ -415,6 +428,33 @@ class CombatEngine(
             if (f.stateId != 11) enterState(f, 11)
             f.velX = 0f
             f.stateType = "C"
+            return
+        }
+
+        // Detect double-tap forward/back for run/dash (100) and backstep (105)
+        if (relX > 0 && prevRel <= 0) {
+            if (tickCount - f.lastFwdTapTick <= 14L && 100 in f.manifest.states) {
+                enterState(f, 100)
+                f.velX = f.manifest.stats.runFwdX * f.facing
+                f.lastFwdTapTick = -100L
+                return
+            }
+            f.lastFwdTapTick = tickCount
+        } else if (relX < 0 && prevRel >= 0) {
+            if (tickCount - f.lastBackTapTick <= 14L && 105 in f.manifest.states) {
+                enterState(f, 105)
+                f.velX = f.manifest.stats.runBackX * f.facing
+                f.lastBackTapTick = -100L
+                return
+            }
+            f.lastBackTapTick = tickCount
+        }
+
+        if (f.stateId == 100 && relX > 0) {
+            f.velX = f.manifest.stats.runFwdX * f.facing
+            return
+        }
+        if (f.stateId == 105 && f.stateTime < 14) {
             return
         }
 
@@ -460,7 +500,36 @@ class CombatEngine(
                 StateControllerType.POS_ADD -> {
                     if (idx !in f.executedControllersInState) {
                         ctrl.floatX?.let { f.x += it * f.facing }
-                        ctrl.floatY?.let { f.y += it }
+                        ctrl.floatY?.let { f.y = (f.y + it).coerceAtMost(FLOOR_Y) }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.POS_SET -> {
+                    if (idx !in f.executedControllersInState) {
+                        val opp = if (f.slot == 1) p2 else p1
+                        if (ctrl.posType == "p2" || ctrl.stringValue?.contains("p2", ignoreCase = true) == true) {
+                            val offsetX = ctrl.floatX ?: 0f
+                            f.x = (opp.x + offsetX * f.facing).coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH)
+                        } else {
+                            ctrl.floatX?.let { f.x = it.coerceIn(-STAGE_HALF_WIDTH, STAGE_HALF_WIDTH) }
+                        }
+                        ctrl.floatY?.let { f.y = it.coerceAtMost(FLOOR_Y) }
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.VAR_SET -> {
+                    val vIdx = ctrl.varIndex
+                    val vVal = ctrl.intValue
+                    if (idx !in f.executedControllersInState && vIdx != null && vVal != null && vIdx in f.vars.indices) {
+                        f.vars[vIdx] = vVal
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.VAR_ADD -> {
+                    val vIdx = ctrl.varIndex
+                    val vVal = ctrl.intValue
+                    if (idx !in f.executedControllersInState && vIdx != null && vVal != null && vIdx in f.vars.indices) {
+                        f.vars[vIdx] += vVal
                         f.executedControllersInState.add(idx)
                     }
                 }
@@ -515,6 +584,71 @@ class CombatEngine(
                         )
                     }
                 }
+                StateControllerType.EXPLOD -> {
+                    val spec = ctrl.explod
+                    if (spec != null && idx !in f.executedControllersInState && explods.size < 28) {
+                        val opp = if (f.slot == 1) p2 else p1
+                        val baseX = when (spec.posType) {
+                            "p2" -> opp.x
+                            "front" -> f.x + 30f * f.facing
+                            "back" -> f.x - 30f * f.facing
+                            else -> f.x
+                        }
+                        val baseY = if (spec.posType == "p2") opp.y else f.y
+                        val spawnFacing = if (spec.facing < 0) -f.facing else f.facing
+                        explods.add(
+                            ActiveExplod(
+                                uid = nextExplodUid++,
+                                explodId = spec.id,
+                                ownerSlot = f.slot,
+                                animId = spec.anim,
+                                animState = AnimationSystem.reset(spec.anim),
+                                x = baseX + spec.posX * f.facing,
+                                y = baseY + spec.posY,
+                                velX = spec.velX * spawnFacing,
+                                velY = spec.velY,
+                                facing = spawnFacing,
+                                scaleX = spec.scaleX,
+                                scaleY = spec.scaleY,
+                                sprPriority = spec.sprPriority,
+                                remainingTicks = spec.removeTime
+                            )
+                        )
+                        f.executedControllersInState.add(idx)
+                    }
+                }
+                StateControllerType.REMOVE_EXPLOD -> {
+                    val targetId = ctrl.intValue
+                    explods.removeAll { it.ownerSlot == f.slot && (targetId == null || it.explodId == targetId) }
+                }
+                StateControllerType.HELPER -> {
+                    val spec = ctrl.helper
+                    if (spec != null && idx !in f.executedControllersInState && helpers.size < 10) {
+                        val opp = if (f.slot == 1) p2 else p1
+                        val baseX = if (spec.posType == "p2") opp.x else f.x
+                        val baseY = if (spec.posType == "p2") opp.y else f.y
+                        val helperState = f.manifest.states[spec.stateNo]
+                        val animId = helperState?.anim ?: spec.stateNo
+                        val spawnFacing = if (spec.facing < 0) -f.facing else f.facing
+                        helpers.add(
+                            ActiveHelper(
+                                uid = nextHelperUid++,
+                                helperId = spec.helperId,
+                                ownerSlot = f.slot,
+                                stateId = spec.stateNo,
+                                animState = AnimationSystem.reset(animId),
+                                x = baseX + spec.posX * f.facing,
+                                y = baseY + spec.posY,
+                                velX = (helperState?.velSetX ?: 0f) * spawnFacing,
+                                velY = helperState?.velSetY ?: 0f,
+                                facing = spawnFacing,
+                                scaleX = spec.scaleX,
+                                scaleY = spec.scaleY
+                            )
+                        )
+                        f.executedControllersInState.add(idx)
+                    }
+                }
                 StateControllerType.CHANGE_STATE, StateControllerType.SELF_STATE -> {
                     val nextId = ctrl.intValue ?: return@forEachIndexed
                     if (nextId != f.stateId) {
@@ -529,6 +663,8 @@ class CombatEngine(
                         f.executedControllersInState.add(idx)
                     }
                 }
+                StateControllerType.DESTROY_SELF,
+                StateControllerType.COSMETIC_NOOP,
                 StateControllerType.UNSUPPORTED -> Unit
             }
         }
@@ -561,12 +697,17 @@ class CombatEngine(
         cond.alwaysTrue?.let { if (!it) return false }
         cond.timeEquals?.let { if (f.stateTime != it) return false }
         cond.timeGreaterOrEqual?.let { if (f.stateTime < it) return false }
+        cond.timeGreaterThan?.let { if (f.stateTime <= it) return false }
+        cond.timeLessThan?.let { if (f.stateTime >= it) return false }
         cond.animTimeEquals?.let { target ->
             if (target == 0 && !f.animState.loopCompleted && remainingAnimTicks > 0) return false
             if (target < 0 && remainingAnimTicks != -target) return false
         }
         cond.animElemEquals?.let { elem ->
             if (f.animState.frameIndex + 1 != elem || f.animState.tickInFrame != 0) return false
+        }
+        cond.animElemGreaterOrEqual?.let { elem ->
+            if (f.animState.frameIndex + 1 < elem) return false
         }
         cond.commandEquals?.let { name ->
             val def = f.manifest.commands.firstOrNull { it.name == name } ?: return false
@@ -578,12 +719,44 @@ class CombatEngine(
         if (cond.requireMoveHit && !f.hitConnectedInState) return false
         cond.minPower?.let { if (f.power < it) return false }
         cond.stateTypeEquals?.let { if (f.stateType != it) return false }
+        cond.stateTypeNotEquals?.let { if (f.stateType == it) return false }
+        cond.stateNoEquals?.let { if (f.stateId != it) return false }
         cond.requireCtrl?.let { if (f.ctrl != it) return false }
         cond.aliveEquals?.let { wantAlive -> if ((f.hp > 0) != wantAlive) return false }
         val curRoundState = if (phase == RoundPhase.FIGHT) 2 else 1
         cond.roundStateEquals?.let { if (curRoundState != it) return false }
         cond.roundStateNotEquals?.let { if (curRoundState == it) return false }
+
+        if (cond.varIndex != null && cond.varOp != null && cond.varValue != null) {
+            val actual = f.vars.getOrNull(cond.varIndex) ?: return false
+            if (!compareInt(actual, cond.varOp, cond.varValue)) return false
+        }
+        if (cond.p2DistXOp != null && cond.p2DistXVal != null) {
+            val opp = if (f.slot == 1) p2 else p1
+            val dist = (opp.x - f.x) * f.facing
+            if (!compareFloat(dist, cond.p2DistXOp, cond.p2DistXVal)) return false
+        }
         return true
+    }
+
+    private fun compareInt(actual: Int, op: String, target: Int): Boolean = when (op) {
+        "=" -> actual == target
+        "!=" -> actual != target
+        ">" -> actual > target
+        "<" -> actual < target
+        ">=" -> actual >= target
+        "<=" -> actual <= target
+        else -> false
+    }
+
+    private fun compareFloat(actual: Float, op: String, target: Float): Boolean = when (op) {
+        "=" -> abs(actual - target) < 0.5f
+        "!=" -> abs(actual - target) >= 0.5f
+        ">" -> actual > target
+        "<" -> actual < target
+        ">=" -> actual >= target
+        "<=" -> actual <= target
+        else -> false
     }
 
     private fun enterState(f: FighterRuntime, newStateId: Int) {
@@ -600,7 +773,7 @@ class CombatEngine(
             f.moveType = def.moveType
             f.physics = def.physics
             f.ctrl = when {
-                newStateId in listOf(0, 10, 11, 12, 20, 21, 40, 50) -> true
+                newStateId in listOf(0, 10, 11, 12, 20, 21, 40, 50, 100, 105) -> true
                 def.ctrl != null -> def.ctrl != 0
                 else -> false
             }
@@ -671,6 +844,190 @@ class CombatEngine(
         }
     }
 
+    private fun stepExplods() {
+        val iter = explods.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            val owner = if (e.ownerSlot == 1) p1 else p2
+            val newAnim = AnimationSystem.step(owner.manifest.animations, e.animState)
+            val action = owner.manifest.animations[e.animId]
+            val hasLoop = action != null && action.frames.lastOrNull()?.durationTicks == -1
+            val nextRemaining = if (e.remainingTicks > 0) e.remainingTicks - 1 else e.remainingTicks
+            val expired = (e.remainingTicks > 0 && nextRemaining <= 0) ||
+                (e.remainingTicks == -2 && newAnim.loopCompleted && !hasLoop) ||
+                (action == null)
+            if (expired) {
+                iter.remove()
+            } else {
+                val idx = explods.indexOf(e)
+                if (idx >= 0) {
+                    explods[idx] = e.copy(
+                        x = e.x + e.velX,
+                        y = e.y + e.velY,
+                        animState = newAnim,
+                        remainingTicks = nextRemaining
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stepHelpers() {
+        val iter = helpers.iterator()
+        while (iter.hasNext()) {
+            val h = iter.next()
+            val owner = if (h.ownerSlot == 1) p1 else p2
+            val opp = if (h.ownerSlot == 1) p2 else p1
+            val stateDef = owner.manifest.states[h.stateId]
+            var destroyed = false
+
+            if (stateDef != null) {
+                val action = owner.manifest.animations[h.animState.actionId]
+                val totalTicks = action?.frames?.sumOf { it.durationTicks.coerceAtLeast(1) } ?: 1
+                val remTicks = (totalTicks - h.animState.totalTicksInAction).coerceAtLeast(0)
+
+                stateDef.controllers.forEachIndexed { idx, ctrl ->
+                    if (destroyed) return@forEachIndexed
+                    val matches = ctrl.triggers.any { andGrp ->
+                        andGrp.isNotEmpty() && andGrp.all { cond ->
+                            checkHelperCondition(h, owner, opp, cond, remTicks)
+                        }
+                    }
+                    if (!matches) return@forEachIndexed
+
+                    when (ctrl.type) {
+                        StateControllerType.DESTROY_SELF -> destroyed = true
+                        StateControllerType.CHANGE_ANIM -> {
+                            ctrl.intValue?.let { animId ->
+                                if (h.animState.actionId != animId) h.animState = AnimationSystem.reset(animId)
+                            }
+                        }
+                        StateControllerType.VEL_SET -> {
+                            ctrl.floatX?.let { h.velX = it * h.facing }
+                            ctrl.floatY?.let { h.velY = it }
+                        }
+                        StateControllerType.VEL_ADD -> {
+                            ctrl.floatX?.let { h.velX += it * h.facing }
+                            ctrl.floatY?.let { h.velY += it }
+                        }
+                        StateControllerType.POS_ADD -> {
+                            if (idx !in h.executedControllersInState) {
+                                ctrl.floatX?.let { h.x += it * h.facing }
+                                ctrl.floatY?.let { h.y += it }
+                                h.executedControllersInState.add(idx)
+                            }
+                        }
+                        StateControllerType.POS_SET -> {
+                            if (idx !in h.executedControllersInState) {
+                                if (ctrl.posType == "p2") {
+                                    h.x = opp.x + (ctrl.floatX ?: 0f) * h.facing
+                                } else {
+                                    ctrl.floatX?.let { h.x = it }
+                                }
+                                ctrl.floatY?.let { h.y = it }
+                                h.executedControllersInState.add(idx)
+                            }
+                        }
+                        StateControllerType.HIT_DEF -> {
+                            if (idx !in h.executedControllersInState && ctrl.hitDef != null) {
+                                h.activeHitDef = ctrl.hitDef
+                                h.hitConnectedInState = false
+                                h.executedControllersInState.add(idx)
+                            }
+                        }
+                        StateControllerType.EXPLOD -> {
+                            val spec = ctrl.explod
+                            if (spec != null && idx !in h.executedControllersInState && explods.size < 28) {
+                                explods.add(
+                                    ActiveExplod(
+                                        uid = nextExplodUid++,
+                                        explodId = spec.id,
+                                        ownerSlot = h.ownerSlot,
+                                        animId = spec.anim,
+                                        animState = AnimationSystem.reset(spec.anim),
+                                        x = h.x + spec.posX * h.facing,
+                                        y = h.y + spec.posY,
+                                        velX = spec.velX * h.facing,
+                                        velY = spec.velY,
+                                        facing = h.facing,
+                                        scaleX = spec.scaleX,
+                                        scaleY = spec.scaleY,
+                                        sprPriority = spec.sprPriority,
+                                        remainingTicks = spec.removeTime
+                                    )
+                                )
+                                h.executedControllersInState.add(idx)
+                            }
+                        }
+                        StateControllerType.CHANGE_STATE -> {
+                            val nextId = ctrl.intValue
+                            if (nextId != null && nextId != h.stateId) {
+                                h.stateId = nextId
+                                h.stateTime = 0
+                                h.activeHitDef = null
+                                h.hitConnectedInState = false
+                                h.executedControllersInState.clear()
+                                val nextDef = owner.manifest.states[nextId]
+                                h.animState = AnimationSystem.reset(nextDef?.anim ?: nextId)
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+
+            h.x += h.velX
+            h.y += h.velY
+            h.animState = AnimationSystem.step(owner.manifest.animations, h.animState)
+            h.stateTime++
+
+            val action = owner.manifest.animations[h.animState.actionId]
+            val hasLoop = action != null && action.frames.lastOrNull()?.durationTicks == -1
+            if (destroyed || abs(h.x) > STAGE_HALF_WIDTH + 180f || h.stateTime > 200 ||
+                (action == null && h.stateTime > 30) ||
+                (h.animState.loopCompleted && !hasLoop && h.stateTime > 12)
+            ) {
+                iter.remove()
+            }
+        }
+    }
+
+    private fun checkHelperCondition(
+        h: ActiveHelper,
+        owner: FighterRuntime,
+        opp: FighterRuntime,
+        cond: TriggerCondition,
+        remainingAnimTicks: Int
+    ): Boolean {
+        if (!cond.isRecognized) return false
+        cond.alwaysTrue?.let { if (!it) return false }
+        cond.timeEquals?.let { if (h.stateTime != it) return false }
+        cond.timeGreaterOrEqual?.let { if (h.stateTime < it) return false }
+        cond.timeGreaterThan?.let { if (h.stateTime <= it) return false }
+        cond.timeLessThan?.let { if (h.stateTime >= it) return false }
+        cond.animTimeEquals?.let { target ->
+            if (target == 0 && !h.animState.loopCompleted && remainingAnimTicks > 0) return false
+            if (target < 0 && remainingAnimTicks != -target) return false
+        }
+        cond.animElemEquals?.let { elem ->
+            if (h.animState.frameIndex + 1 != elem || h.animState.tickInFrame != 0) return false
+        }
+        cond.animElemGreaterOrEqual?.let { elem ->
+            if (h.animState.frameIndex + 1 < elem) return false
+        }
+        if (cond.requireMoveContact && !h.hitConnectedInState) return false
+        if (cond.requireMoveHit && !h.hitConnectedInState) return false
+        cond.aliveEquals?.let { wantAlive -> if ((owner.hp > 0) != wantAlive) return false }
+        val curRoundState = if (phase == RoundPhase.FIGHT) 2 else 1
+        cond.roundStateEquals?.let { if (curRoundState != it) return false }
+        cond.roundStateNotEquals?.let { if (curRoundState == it) return false }
+        if (cond.p2DistXOp != null && cond.p2DistXVal != null) {
+            val dist = (opp.x - h.x) * h.facing
+            if (!compareFloat(dist, cond.p2DistXOp, cond.p2DistXVal)) return false
+        }
+        return true
+    }
+
     private fun resolveCombatCollisions() {
         val p1Hit = getWorldHitboxes(p1)
         val p2Hurt = getWorldHurtboxes(p2)
@@ -709,6 +1066,24 @@ class CombatEngine(
             if (boxesIntersect(projBoxes, targetHurt)) {
                 applyHit(owner, target, proj.hitDef, proj.x, proj.y)
                 projectiles[i] = proj.copy(hasHit = true)
+            }
+        }
+
+        // Helper collisions
+        for (h in helpers) {
+            if (h.hitConnectedInState) continue
+            val owner = if (h.ownerSlot == 1) p1 else p2
+            val target = if (h.ownerSlot == 1) p2 else p1
+            val targetHurt = if (h.ownerSlot == 1) p2Hurt else p1Hurt
+            val hFrame = AnimationSystem.currentFrame(owner.manifest.animations, h.animState)
+            if (hFrame != null && hFrame.hitboxes.isNotEmpty()) {
+                val hBoxes = toWorldBoxes(hFrame.hitboxes, h.x, h.y, h.facing, h.scaleX, h.scaleY)
+                if (boxesIntersect(hBoxes, targetHurt)) {
+                    val hitSpec = h.activeHitDef ?: HitDefSpec(damage = 55)
+                    val hitPt = midpoint(hBoxes.first(), targetHurt.first())
+                    applyHit(owner, target, hitSpec, hitPt.first, hitPt.second)
+                    h.hitConnectedInState = true
+                }
             }
         }
     }
@@ -858,6 +1233,8 @@ class CombatEngine(
             p1 = toFighterSnapshot(p1),
             p2 = toFighterSnapshot(p2),
             projectiles = projectiles.toList(),
+            explods = explods.toList(),
+            helpers = helpers.toList(),
             sparks = sparks.toList(),
             winnerSlot = winnerSlot
         )
